@@ -1,0 +1,923 @@
+//! Standalone multi-tab terminal shell with animated full-width pill tabs,
+//! drag-to-reposition, macOS menu bar integration, multi-window support, and close confirmation.
+
+use std::cell::{Cell as StdCell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use aimer::input::TextEditingController;
+use aimer::modal::{Modal, ModalHandle, ModalScope};
+use aimer::shortcut::menu::{AppMenu, Menu, set_app_menu};
+use aimer::style::*;
+use aimer::*;
+
+use crate::pty::{PtyConfig, TerminalSession};
+use crate::terminal::SearchMatch;
+
+use super::close_confirm_modal::CloseConfirmModal;
+use super::palette::TerminalTheme;
+use super::search_bar::SearchBar;
+use super::tab_bar::{TabBar, TabBarItem};
+use super::terminal_view::TerminalView;
+
+const DEFAULT_FONT_SIZE: f32 = 14.0;
+const MIN_FONT_SIZE: f32 = 8.0;
+const MAX_FONT_SIZE: f32 = 36.0;
+const ZOOM_STEP: f32 = 2.0;
+const DEFAULT_WINDOW_WIDTH: u32 = 890;
+const DEFAULT_WINDOW_HEIGHT: u32 = 508;
+
+#[derive(Clone, Copy)]
+enum ShellCommand {
+    NewWindow,
+    NewTab,
+    DetachTabToWindow,
+    CloseActiveTab,
+    Find,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    PrevTab,
+    NextTab,
+    SelectTab(usize),
+}
+
+thread_local! {
+    static SHELL_COMMAND_HANDLER: RefCell<Option<Rc<dyn Fn(ShellCommand)>>> =
+        const { RefCell::new(None) };
+    static LAST_MENU_TABS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn dispatch_shell_command(cmd: ShellCommand) {
+    let handler = SHELL_COMMAND_HANDLER.with(|slot| slot.borrow().clone());
+    if let Some(cb) = handler {
+        cb(cmd);
+    }
+}
+
+/// Installs or updates the native application menu with shortcuts and only the currently open tabs.
+pub fn install_menu(tab_titles: &[&str]) {
+    let new_tab = if cfg!(target_vendor = "apple") {
+        "Cmd+T"
+    } else {
+        "Ctrl+Shift+T"
+    };
+    let close_tab = if cfg!(target_vendor = "apple") {
+        "Cmd+W"
+    } else {
+        "Ctrl+Shift+W"
+    };
+    let prev_tab = if cfg!(target_vendor = "apple") {
+        "Cmd+Left"
+    } else {
+        "Ctrl+Shift+Left"
+    };
+    let next_tab = if cfg!(target_vendor = "apple") {
+        "Cmd+Right"
+    } else {
+        "Ctrl+Shift+Right"
+    };
+
+    let mut tab_menu = Menu::new("Tab")
+        .item("Previous Tab", prev_tab, || {
+            dispatch_shell_command(ShellCommand::PrevTab);
+        })
+        .item("Next Tab", next_tab, || {
+            dispatch_shell_command(ShellCommand::NextTab);
+        });
+
+    let visible_count = tab_titles.len().min(9);
+    if visible_count > 0 {
+        tab_menu = tab_menu.separator();
+        for (idx, title) in tab_titles.iter().take(visible_count).enumerate() {
+            let chord = if cfg!(target_vendor = "apple") {
+                format!("Cmd+{}", idx + 1)
+            } else {
+                format!("Ctrl+{}", idx + 1)
+            };
+            let label = if title.is_empty() {
+                format!("Tab {}", idx + 1)
+            } else {
+                format!("{}. {}", idx + 1, title)
+            };
+            tab_menu = tab_menu.item(label, &chord, move || {
+                dispatch_shell_command(ShellCommand::SelectTab(idx));
+            });
+        }
+    }
+
+    // Named `"File"` so Aimer's macOS menu builder replaces its built-in `File` menu
+    // (which otherwise binds `Cmd+W` to `PredefinedMenuItem::close_window` before user menus).
+    set_app_menu(
+        AppMenu::new()
+            .menu(
+                Menu::new("File")
+                    .item("New Window", "CmdOrCtrl+N", || {
+                        dispatch_shell_command(ShellCommand::NewWindow);
+                    })
+                    .item("New Tab", new_tab, || {
+                        dispatch_shell_command(ShellCommand::NewTab);
+                    })
+                    .item("Move Tab to New Window", "CmdOrCtrl+Shift+N", || {
+                        dispatch_shell_command(ShellCommand::DetachTabToWindow);
+                    })
+                    .separator()
+                    .item("Close Tab", close_tab, || {
+                        dispatch_shell_command(ShellCommand::CloseActiveTab);
+                    }),
+            )
+            .menu(
+                Menu::new("View")
+                    .item("Find\u{2026}", "CmdOrCtrl+F", || {
+                        dispatch_shell_command(ShellCommand::Find);
+                    })
+                    .separator()
+                    .item("Zoom In", "CmdOrCtrl+=", || {
+                        dispatch_shell_command(ShellCommand::ZoomIn);
+                    })
+                    .item("Zoom Out", "CmdOrCtrl+-", || {
+                        dispatch_shell_command(ShellCommand::ZoomOut);
+                    })
+                    .item("Actual Size", "CmdOrCtrl+0", || {
+                        dispatch_shell_command(ShellCommand::ZoomReset);
+                    }),
+            )
+            .menu(tab_menu),
+    );
+}
+
+struct TabEntry {
+    id: u64,
+    title: String,
+    session: Arc<TerminalSession>,
+    animate_open: bool,
+    created_at: Instant,
+    closing_at: Option<Instant>,
+}
+
+/// Standalone Saltty window shell managing terminal tabs, shortcuts, multi-window, and modals.
+#[derive(Clone, StatefulWidget)]
+pub struct SalttyShell {
+    default_rows: usize,
+    default_cols: usize,
+    initial_font_size: f32,
+    initial_tab: Option<(Arc<TerminalSession>, String)>,
+    window_id: Rc<StdCell<Option<WindowId>>>,
+}
+
+impl SalttyShell {
+    /// Creates a new standalone shell whose tabs start at `default_rows` by `default_cols`.
+    pub fn new(default_rows: usize, default_cols: usize) -> Self {
+        Self {
+            default_rows: default_rows.max(1),
+            default_cols: default_cols.max(1),
+            initial_font_size: DEFAULT_FONT_SIZE,
+            initial_tab: None,
+            window_id: Rc::new(StdCell::new(None)),
+        }
+    }
+
+    fn for_secondary_window(
+        default_rows: usize,
+        default_cols: usize,
+        font_size: f32,
+        initial_tab: Option<(Arc<TerminalSession>, String)>,
+        window_id: Rc<StdCell<Option<WindowId>>>,
+    ) -> Self {
+        Self {
+            default_rows: default_rows.max(1),
+            default_cols: default_cols.max(1),
+            initial_font_size: font_size,
+            initial_tab,
+            window_id,
+        }
+    }
+}
+
+struct SalttyShellState {
+    default_rows: usize,
+    default_cols: usize,
+    font_size: f32,
+    window_id: Rc<StdCell<Option<WindowId>>>,
+    tabs: Vec<TabEntry>,
+    active_index: usize,
+    next_id: u64,
+    pending_close_tab: Option<u64>,
+    active_modal: RefCell<Option<(u64, ModalHandle)>>,
+    search_open: bool,
+    search_query: String,
+    search_matches: Arc<Vec<SearchMatch>>,
+    search_index: Option<usize>,
+    search_controller: TextEditingController,
+    search_focus: FocusNode,
+}
+
+impl SalttyShellState {
+    fn spawn_tab(&mut self, animate_open: bool) -> TabEntry {
+        let id = self.next_id;
+        self.next_id += 1;
+        let session = Arc::new(
+            TerminalSession::spawn(
+                PtyConfig::new(self.default_rows, self.default_cols),
+                Some(Arc::new(aimer::events::window::request_animation_frame)),
+            )
+            .expect("failed to spawn shell PTY for tab"),
+        );
+        TabEntry {
+            id,
+            title: "~".to_string(),
+            session,
+            animate_open,
+            created_at: Instant::now(),
+            closing_at: None,
+        }
+    }
+
+    fn dismiss_modal(&self) {
+        if let Some((_, handle)) = self.active_modal.borrow_mut().take() {
+            handle.dismiss();
+        }
+    }
+
+    fn close_this_window(&self) {
+        if let Some(win_id) = self.window_id.get() {
+            win_id.close();
+        } else {
+            std::process::exit(0);
+        }
+    }
+
+    /// Starts the X-axis collapse animation for `tab_id`, or returns `true` immediately
+    /// if no other open tabs remain (signaling this window should close).
+    fn begin_close_tab(&mut self, tab_id: u64) -> bool {
+        self.dismiss_modal();
+        self.pending_close_tab = None;
+
+        let open_count = self.tabs.iter().filter(|t| t.closing_at.is_none()).count();
+        if open_count <= 1 {
+            self.tabs.retain(|t| t.id != tab_id);
+            return true;
+        }
+
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        if self.tabs[pos].closing_at.is_some() {
+            return false;
+        }
+        self.tabs[pos].closing_at = Some(Instant::now());
+
+        // Immediately focus a non-closing neighbor so typing continues uninterrupted.
+        if self.active_index == pos {
+            if let Some(next_idx) = self.find_neighbor_open_tab(pos) {
+                self.active_index = next_idx;
+            }
+        }
+
+        false
+    }
+
+    fn find_neighbor_open_tab(&self, pos: usize) -> Option<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(i, t)| *i < pos && t.closing_at.is_none())
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(i, t)| *i > pos && t.closing_at.is_none())
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Removes `tab_id` once its collapse animation completes. Returns `true` if no tabs remain.
+    fn finalize_close_tab(&mut self, tab_id: u64) -> bool {
+        let active_id = self.tabs.get(self.active_index).map(|t| t.id);
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.tabs.remove(pos);
+        }
+        if self.tabs.is_empty() {
+            return true;
+        }
+        if let Some(aid) = active_id {
+            if let Some(new_idx) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_index = new_idx;
+                return false;
+            }
+        }
+        self.active_index = self.active_index.min(self.tabs.len() - 1);
+        false
+    }
+
+    /// Moves a tab from `from` to `to`, keeping `active_index` on the active tab.
+    fn reorder_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let active_id = self.tabs.get(self.active_index).map(|t| t.id);
+        let entry = self.tabs.remove(from);
+        self.tabs.insert(to, entry);
+        if let Some(aid) = active_id {
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_index = idx;
+            }
+        }
+    }
+
+    /// Moves focus to the previous (`step = -1`) or next (`step = 1`) open tab, wrapping around.
+    fn step_active_tab(&mut self, step: isize) {
+        let open_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.closing_at.is_none().then_some(i))
+            .collect();
+        if open_indices.len() <= 1 {
+            return;
+        }
+        let cur_pos = open_indices
+            .iter()
+            .position(|&i| i == self.active_index)
+            .unwrap_or(0);
+        let len = open_indices.len() as isize;
+        let next_pos = (cur_pos as isize + step).rem_euclid(len) as usize;
+        self.active_index = open_indices[next_pos];
+    }
+
+    /// Selects the `zero_based` open tab (`0..=8`). Slot `8` (`Cmd+9`) selects the last open tab
+    /// if there are more than 9 open tabs.
+    fn select_open_tab_index(&mut self, zero_based: usize) {
+        let open_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.closing_at.is_none().then_some(i))
+            .collect();
+        if open_indices.is_empty() {
+            return;
+        }
+        if zero_based == 8 && open_indices.len() > 9 {
+            if let Some(&last) = open_indices.last() {
+                self.active_index = last;
+            }
+            return;
+        }
+        if let Some(&target) = open_indices.get(zero_based) {
+            self.active_index = target;
+        }
+    }
+
+    /// Updates search matches against the active tab and jumps to the latest match.
+    fn update_search_query(&mut self, query: String) {
+        self.search_query = query;
+        let matches = self
+            .tabs
+            .get(self.active_index)
+            .map(|tab| tab.session.with_terminal(|t| t.search(&self.search_query)))
+            .unwrap_or_default();
+        let next_idx = if matches.is_empty() {
+            None
+        } else {
+            Some(matches.len() - 1)
+        };
+        if let (Some(idx), Some(tab)) = (next_idx, self.tabs.get(self.active_index)) {
+            let abs_row = matches[idx].abs_row;
+            tab.session.with_terminal_mut(|t| t.scroll_to_abs_row(abs_row));
+            tab.session.mark_dirty();
+        }
+        self.search_matches = Arc::new(matches);
+        self.search_index = next_idx;
+    }
+
+    fn step_search_match(&mut self, step: isize) {
+        let len = self.search_matches.len();
+        if len == 0 {
+            self.search_index = None;
+            return;
+        }
+        let cur = self.search_index.unwrap_or(0) as isize;
+        let next = (cur + step).rem_euclid(len as isize) as usize;
+        self.search_index = Some(next);
+        if let Some(tab) = self.tabs.get(self.active_index) {
+            let abs_row = self.search_matches[next].abs_row;
+            tab.session.with_terminal_mut(|t| t.scroll_to_abs_row(abs_row));
+            tab.session.mark_dirty();
+        }
+    }
+
+    fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_matches = Arc::new(Vec::new());
+        self.search_index = None;
+    }
+
+    /// Detaches the active tab (preserving its live PTY session) when 2+ open tabs exist.
+    fn detach_active_tab(&mut self) -> Option<(Arc<TerminalSession>, String)> {
+        let open_count = self.tabs.iter().filter(|t| t.closing_at.is_none()).count();
+        if open_count <= 1 || self.active_index >= self.tabs.len() {
+            return None;
+        }
+        self.dismiss_modal();
+        self.pending_close_tab = None;
+        let removed = self.tabs.remove(self.active_index);
+        if self.active_index >= self.tabs.len() {
+            self.active_index = self.tabs.len().saturating_sub(1);
+        }
+        Some((removed.session, removed.title))
+    }
+}
+
+impl State<SalttyShell> for SalttyShellState {
+    fn create(widget: SalttyShell) -> Self {
+        let mut state = Self {
+            default_rows: widget.default_rows,
+            default_cols: widget.default_cols,
+            font_size: widget.initial_font_size,
+            window_id: widget.window_id,
+            tabs: Vec::new(),
+            active_index: 0,
+            next_id: 1,
+            pending_close_tab: None,
+            active_modal: RefCell::new(None),
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Arc::new(Vec::new()),
+            search_index: None,
+            search_controller: TextEditingController::new(),
+            search_focus: FocusNode::new(),
+        };
+        if let Some((session, title)) = widget.initial_tab {
+            let id = state.next_id;
+            state.next_id += 1;
+            state.tabs.push(TabEntry {
+                id,
+                title,
+                session,
+                animate_open: false,
+                created_at: Instant::now(),
+                closing_at: None,
+            });
+        } else {
+            let first = state.spawn_tab(false);
+            state.tabs.push(first);
+        }
+        state
+    }
+
+    fn build(this: StateView<Self>, ctx: &BuildContext) -> impl Widget {
+        // Bind menu bar commands to this shell's state and sync open tabs to the live native menu.
+        bind_active_window_handler(this);
+        sync_menu_tabs_if_changed(&this.tabs);
+
+        let theme = TerminalTheme::default();
+        let bg = Color::Rgba(
+            theme.background[0],
+            theme.background[1],
+            theme.background[2],
+            theme.background[3],
+        );
+
+        // Synchronize the confirmation modal overlay with `pending_close_tab`.
+        if let Some(tab_id) = this.pending_close_tab {
+            let already_open = this
+                .active_modal
+                .borrow()
+                .as_ref()
+                .is_some_and(|(id, handle)| *id == tab_id && handle.is_showing());
+            if !already_open {
+                this.dismiss_modal();
+                let scope = ModalScope::capture(ctx);
+                let on_confirm = move || {
+                    this.set_state(move |state| {
+                        if state.begin_close_tab(tab_id) {
+                            state.close_this_window();
+                        }
+                    });
+                };
+                let on_cancel = move || {
+                    this.set_state(|state| {
+                        state.dismiss_modal();
+                        state.pending_close_tab = None;
+                    });
+                };
+                let handle = Modal::new()
+                    .alignment(Alignment::MidCenter)
+                    .barrier_dismissible(true)
+                    .escape_dismissible(true)
+                    .scope(scope)
+                    .child(CloseConfirmModal::new(on_confirm, on_cancel))
+                    .show();
+                *this.active_modal.borrow_mut() = Some((tab_id, handle));
+            }
+        } else {
+            this.dismiss_modal();
+        }
+
+        let active_tab = this.tabs.get(this.active_index);
+        let tab_items: Vec<TabBarItem> = this
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| TabBarItem {
+                id: t.id,
+                title: t.title.clone(),
+                active: idx == this.active_index && t.closing_at.is_none(),
+                animate_open: t.animate_open,
+                created_at: t.created_at,
+                closing_at: t.closing_at,
+            })
+            .collect();
+
+        let tab_bar = TabBar::new(
+            tab_items,
+            move |tab_id| {
+                this.set_state(move |state| {
+                    if let Some(idx) = state
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == tab_id && t.closing_at.is_none())
+                    {
+                        state.active_index = idx;
+                    }
+                });
+            },
+            move |from, to| {
+                this.set_state(move |state| {
+                    state.reorder_tab(from, to);
+                });
+            },
+            move |tab_id| {
+                this.set_state(move |state| {
+                    if state.finalize_close_tab(tab_id) {
+                        state.close_this_window();
+                    }
+                });
+            },
+        )
+        .theme(theme.clone())
+        .boxed();
+
+        let body: AnyWidget = if let Some(tab) = active_tab {
+            let tab_id = tab.id;
+            let search_matches = if this.search_open {
+                Arc::clone(&this.search_matches)
+            } else {
+                Arc::new(Vec::new())
+            };
+            let active_match = if this.search_open {
+                this.search_index
+            } else {
+                None
+            };
+            let terminal = TerminalView::new(Arc::clone(&tab.session))
+                .with_key(Key::from(tab.id))
+                .theme(theme)
+                .font_size(this.font_size)
+                .handle_zoom_locally(false)
+                .auto_focus(!this.search_open)
+                .padding_top(6.0)
+                .show_title_in_inset(false)
+                .search_highlights(search_matches, active_match)
+                .on_focus(move || {
+                    bind_active_window_handler(this);
+                    sync_menu_tabs_if_changed(&this.tabs);
+                })
+                .on_exit(move || {
+                    this.set_state(move |state| {
+                        if state.begin_close_tab(tab_id) {
+                            state.close_this_window();
+                        }
+                    });
+                })
+                .on_title_change(move |new_title| {
+                    this.set_state(move |state| {
+                        if let Some(entry) = state.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if entry.title != new_title {
+                                entry.title = new_title;
+                            }
+                        }
+                    });
+                })
+                .boxed();
+
+            if this.search_open {
+                let search_overlay = Positioned::new()
+                    .top(8.0)
+                    .right(12.0)
+                    .child(SearchBar::new(
+                        this.search_controller.clone(),
+                        this.search_focus.clone(),
+                        this.search_matches.len(),
+                        this.search_index,
+                        move |query| {
+                            this.set_state(move |state| state.update_search_query(query));
+                        },
+                        move || {
+                            this.set_state(|state| state.step_search_match(1));
+                        },
+                        move || {
+                            this.set_state(|state| state.step_search_match(-1));
+                        },
+                        move || {
+                            this.set_state(|state| state.close_search());
+                        },
+                    ))
+                    .boxed();
+                Stack::new().children([terminal, search_overlay]).boxed()
+            } else {
+                terminal
+            }
+        } else {
+            SizedBox::new().boxed()
+        };
+
+        let new_tab_chord = if cfg!(target_vendor = "apple") {
+            "Cmd+T"
+        } else {
+            "Ctrl+Shift+T"
+        };
+        let close_tab_chord = if cfg!(target_vendor = "apple") {
+            "Cmd+W"
+        } else {
+            "Ctrl+Shift+W"
+        };
+        let prev_tab_chord = if cfg!(target_vendor = "apple") {
+            "Cmd+Left"
+        } else {
+            "Ctrl+Shift+Left"
+        };
+        let next_tab_chord = if cfg!(target_vendor = "apple") {
+            "Cmd+Right"
+        } else {
+            "Ctrl+Shift+Right"
+        };
+
+        let mut shortcuts = Shortcuts::new()
+            .window(true)
+            .bind_str("CmdOrCtrl+N", move || {
+                handle_shell_command(this, ShellCommand::NewWindow);
+            })
+            .bind_str("CmdOrCtrl+Shift+N", move || {
+                handle_shell_command(this, ShellCommand::DetachTabToWindow);
+            })
+            .bind_str(new_tab_chord, move || {
+                handle_shell_command(this, ShellCommand::NewTab);
+            })
+            .bind_str(close_tab_chord, move || {
+                handle_shell_command(this, ShellCommand::CloseActiveTab);
+            })
+            .bind_str(prev_tab_chord, move || {
+                handle_shell_command(this, ShellCommand::PrevTab);
+            })
+            .bind_str(next_tab_chord, move || {
+                handle_shell_command(this, ShellCommand::NextTab);
+            })
+            .bind_str("CmdOrCtrl+F", move || {
+                handle_shell_command(this, ShellCommand::Find);
+            })
+            .bind_str("CmdOrCtrl+=", move || {
+                handle_shell_command(this, ShellCommand::ZoomIn);
+            })
+            .bind_str("CmdOrCtrl+Shift+=", move || {
+                handle_shell_command(this, ShellCommand::ZoomIn);
+            })
+            .bind_str("CmdOrCtrl+-", move || {
+                handle_shell_command(this, ShellCommand::ZoomOut);
+            })
+            .bind_str("CmdOrCtrl+0", move || {
+                handle_shell_command(this, ShellCommand::ZoomReset);
+            });
+
+        for idx in 0..9usize {
+            let chord = if cfg!(target_vendor = "apple") {
+                format!("Cmd+{}", idx + 1)
+            } else {
+                format!("Ctrl+{}", idx + 1)
+            };
+            shortcuts = shortcuts.bind_str(&chord, move || {
+                handle_shell_command(this, ShellCommand::SelectTab(idx));
+            });
+        }
+
+        shortcuts.child(
+            Container::new().color(bg).child(
+                Column::new().children([
+                    tab_bar,
+                    Expanded::new().box_child(body),
+                ]),
+            ),
+        )
+    }
+}
+
+fn sync_menu_tabs_if_changed(tabs: &[TabEntry]) {
+    let titles: Vec<String> = tabs
+        .iter()
+        .filter(|t| t.closing_at.is_none())
+        .take(9)
+        .map(|t| t.title.clone())
+        .collect();
+    let changed = LAST_MENU_TABS.with(|slot| {
+        let mut last = slot.borrow_mut();
+        if *last == titles {
+            false
+        } else {
+            *last = titles.clone();
+            true
+        }
+    });
+    if changed {
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        install_menu(&refs);
+    }
+}
+
+fn bind_active_window_handler(this: StateView<SalttyShellState>) {
+    SHELL_COMMAND_HANDLER.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::new(move |cmd| handle_shell_command(this, cmd)));
+    });
+}
+
+fn handle_shell_command(this: StateView<SalttyShellState>, cmd: ShellCommand) {
+    match cmd {
+        ShellCommand::NewWindow => {
+            open_new_terminal_window(this.default_rows, this.default_cols, this.font_size, None);
+        }
+        ShellCommand::NewTab => {
+            this.set_state(|state| {
+                let tab = state.spawn_tab(true);
+                state.tabs.push(tab);
+                state.active_index = state.tabs.len() - 1;
+            });
+        }
+        ShellCommand::DetachTabToWindow => {
+            this.set_state(|state| {
+                let rows = state.default_rows;
+                let cols = state.default_cols;
+                let font_size = state.font_size;
+                if let Some(detached) = state.detach_active_tab() {
+                    open_new_terminal_window(rows, cols, font_size, Some(detached));
+                }
+            });
+        }
+        ShellCommand::CloseActiveTab => {
+            this.set_state(|state| {
+                let Some(tab) = state.tabs.get(state.active_index) else {
+                    state.close_this_window();
+                    return;
+                };
+                let tab_id = tab.id;
+                if tab.session.has_running_foreground_process() {
+                    state.pending_close_tab = Some(tab_id);
+                } else if state.begin_close_tab(tab_id) {
+                    state.close_this_window();
+                }
+            });
+        }
+        ShellCommand::Find => {
+            this.set_state(|state| {
+                state.search_open = true;
+                state.search_focus.request_focus();
+                let existing = state.search_query.clone();
+                if !existing.is_empty() {
+                    state.update_search_query(existing);
+                }
+            });
+        }
+        ShellCommand::ZoomIn => adjust_zoom(this, Some(ZOOM_STEP)),
+        ShellCommand::ZoomOut => adjust_zoom(this, Some(-ZOOM_STEP)),
+        ShellCommand::ZoomReset => adjust_zoom(this, None),
+        ShellCommand::PrevTab => {
+            this.set_state(|state| state.step_active_tab(-1));
+        }
+        ShellCommand::NextTab => {
+            this.set_state(|state| state.step_active_tab(1));
+        }
+        ShellCommand::SelectTab(idx) => {
+            this.set_state(move |state| state.select_open_tab_index(idx));
+        }
+    }
+}
+
+fn adjust_zoom(this: StateView<SalttyShellState>, delta: Option<f32>) {
+    this.set_state(move |state| {
+        let next = match delta {
+            Some(d) => (state.font_size + d).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+            None => DEFAULT_FONT_SIZE,
+        };
+        if (next - state.font_size).abs() > f32::EPSILON {
+            state.font_size = next;
+        }
+    });
+}
+
+fn open_new_terminal_window(
+    rows: usize,
+    cols: usize,
+    font_size: f32,
+    initial_tab: Option<(Arc<TerminalSession>, String)>,
+) {
+    let win_id_slot: Rc<StdCell<Option<WindowId>>> = Rc::new(StdCell::new(None));
+    let win_id_for_builder = Rc::clone(&win_id_slot);
+    let initial_slot = RefCell::new(initial_tab);
+
+    let id = NewWindow::new()
+        .title("Saltty")
+        .size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        .builder(move |_| {
+            let tab = initial_slot.borrow_mut().take();
+            SalttyShell::for_secondary_window(
+                rows,
+                cols,
+                font_size,
+                tab,
+                Rc::clone(&win_id_for_builder),
+            )
+        })
+        .open();
+
+    win_id_slot.set(Some(id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn closing_and_reordering_tabs_preserves_active_tab_and_animates_close() {
+        let mut state = SalttyShellState::create(SalttyShell::new(25, 100));
+        let second = state.spawn_tab(true);
+        let third = state.spawn_tab(true);
+        let first_id = state.tabs[0].id;
+        let second_id = second.id;
+        let third_id = third.id;
+        state.tabs.push(second);
+        state.tabs.push(third);
+        state.active_index = 2;
+
+        // Reorder third tab to index 0; active_index must follow third_id.
+        state.reorder_tab(2, 0);
+        assert_eq!(state.tabs[0].id, third_id);
+        assert_eq!(state.active_index, 0);
+
+        // Closing third_id starts collapse animation without exiting and switches active tab.
+        assert!(!state.begin_close_tab(third_id));
+        assert!(state.tabs[0].closing_at.is_some());
+        assert_ne!(state.tabs[state.active_index].id, third_id);
+
+        // Finalizing removes third_id and keeps the other two tabs alive.
+        assert!(!state.finalize_close_tab(third_id));
+        assert_eq!(state.tabs.len(), 2);
+        assert!(state.tabs.iter().any(|t| t.id == first_id));
+        assert!(state.tabs.iter().any(|t| t.id == second_id));
+
+        // Closing second_id leaves first_id; closing first_id reports empty (exit).
+        assert!(!state.begin_close_tab(second_id));
+        assert!(!state.finalize_close_tab(second_id));
+        assert!(state.begin_close_tab(first_id));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn tab_navigation_and_detach_work_across_multiple_tabs() {
+        let mut state = SalttyShellState::create(SalttyShell::new(25, 100));
+        let second = state.spawn_tab(true);
+        let third = state.spawn_tab(true);
+        state.tabs[0].title = "tab1".to_string();
+        state.tabs.push(TabEntry {
+            title: "tab2".to_string(),
+            ..second
+        });
+        state.tabs.push(TabEntry {
+            title: "tab3".to_string(),
+            ..third
+        });
+        state.active_index = 0;
+
+        // Cmd+Left wraps from first to last; Cmd+Right wraps from last to first.
+        state.step_active_tab(-1);
+        assert_eq!(state.active_index, 2);
+        state.step_active_tab(1);
+        assert_eq!(state.active_index, 0);
+
+        // Cmd+1..9 direct selection (and out-of-range is a safe no-op).
+        state.select_open_tab_index(1);
+        assert_eq!(state.active_index, 1);
+        state.select_open_tab_index(7);
+        assert_eq!(state.active_index, 1);
+
+        // Detaching active tab (tab2) returns its live session and leaves 2 tabs.
+        let detached = state.detach_active_tab().expect("should detach tab2");
+        assert_eq!(detached.1, "tab2");
+        assert_eq!(state.tabs.len(), 2);
+
+        // Detaching down to 1 tab works, then detaching the sole remaining tab returns None.
+        assert!(state.detach_active_tab().is_some());
+        assert_eq!(state.tabs.len(), 1);
+        assert!(state.detach_active_tab().is_none());
+    }
+}

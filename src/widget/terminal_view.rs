@@ -1,0 +1,1495 @@
+//! Embeddable Aimer terminal viewport widget (`TerminalView`).
+//!
+//! Renders the active terminal grid using batched per-row draw commands directly on
+//! `Canvas::of(ctx)`, avoiding per-cell widgets so frame time stays proportional to visible rows.
+
+use std::cell::{Cell as StdCell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aimer::canvas::{
+    Canvas, FontFamily, FontStyle, Rect, RenderColor, TextHorizontalAlign, TextOverflowMode,
+};
+use aimer::cupid::utilities::Vec2d as CupidVec2d;
+use aimer::events::element::{
+    ElementEvent, KeyAction, Modifiers as AimerModifiers, NamedKey,
+};
+use aimer::events::pointer::{PointerButton, note_scroll_used};
+use aimer::venus::{TaskId, Venus};
+use aimer::{
+    AnyElement, BuildContext, Drawable, Element, EventElement, EventResult, EventTreeRole,
+    FocusNode, InteractionBounds, InteractionSource, Key, LayoutElement, Rebuildable, ResolvedSize,
+    Vec2d, VisitorElement, Widget,
+};
+
+use crate::pty::TerminalSession;
+use crate::terminal::{
+    CellFlags, CellStyle, CursorShape, GridPos, Modifiers, MouseAction, MouseButton, MouseMode,
+    SearchMatch, Selection, SelectionMode, TermColor, TermKey, TerminalEvent, encode_mouse,
+    word_bounds_at,
+};
+
+use super::palette::TerminalTheme;
+
+/// Embeddable terminal widget for standalone Saltty and Refractor.
+#[derive(Clone)]
+pub struct TerminalView {
+    session: Arc<TerminalSession>,
+    theme: TerminalTheme,
+    font_family: FontFamily,
+    font_size: f32,
+    padding: f32,
+    padding_top: Option<f32>,
+    show_title_in_inset: bool,
+    handle_zoom_locally: bool,
+    auto_focus: bool,
+    on_title_change: Option<Rc<dyn Fn(String)>>,
+    on_focus: Option<Rc<dyn Fn()>>,
+    on_exit: Option<Rc<dyn Fn()>>,
+    search_matches: Arc<Vec<SearchMatch>>,
+    active_search_match: Option<usize>,
+    widget_key: Option<Key>,
+}
+
+impl TerminalView {
+    /// Creates a new terminal view bound to `session`.
+    pub fn new(session: Arc<TerminalSession>) -> Self {
+        Self {
+            session,
+            theme: TerminalTheme::default(),
+            font_family: crate::fonts::terminal_family(),
+            font_size: 14.0,
+            padding: 12.0,
+            padding_top: None,
+            show_title_in_inset: false,
+            handle_zoom_locally: true,
+            auto_focus: true,
+            on_title_change: None,
+            on_focus: None,
+            on_exit: None,
+            search_matches: Arc::new(Vec::new()),
+            active_search_match: None,
+            widget_key: None,
+        }
+    }
+
+    /// Controls whether `TerminalView` requests keyboard focus when mounted (`true` by default).
+    pub fn auto_focus(mut self, auto_focus: bool) -> Self {
+        self.auto_focus = auto_focus;
+        self
+    }
+
+    /// Registers a callback invoked when this terminal receives keyboard or pointer focus.
+    pub fn on_focus(mut self, callback: impl Fn() + 'static) -> Self {
+        self.on_focus = Some(Rc::new(callback));
+        self
+    }
+
+    /// Registers a callback invoked once when the backing shell process exits.
+    pub fn on_exit(mut self, callback: impl Fn() + 'static) -> Self {
+        self.on_exit = Some(Rc::new(callback));
+        self
+    }
+
+    /// Highlights search matches across scrollback and the active screen.
+    pub fn search_highlights(
+        mut self,
+        matches: Arc<Vec<SearchMatch>>,
+        active: Option<usize>,
+    ) -> Self {
+        self.search_matches = matches;
+        self.active_search_match = active;
+        self
+    }
+
+    /// Controls whether `TerminalView` handles zoom shortcuts internally (`true` by default)
+    /// or lets an enclosing shell manage zoom across tabs (`false`).
+    pub fn handle_zoom_locally(mut self, local: bool) -> Self {
+        self.handle_zoom_locally = local;
+        self
+    }
+
+    /// Assigns an explicit Aimer widget key (used when switching between tabs).
+    pub fn with_key(mut self, key: Key) -> Self {
+        self.widget_key = Some(key);
+        self
+    }
+
+    /// Registers a UI-thread callback invoked when the terminal emits OSC 0/2 title updates.
+    pub fn on_title_change(mut self, callback: impl Fn(String) + 'static) -> Self {
+        self.on_title_change = Some(Rc::new(callback));
+        self
+    }
+
+    /// Sets the visual theme/palette.
+    pub fn theme(mut self, theme: TerminalTheme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    /// Sets the monospace font family used to render terminal cells.
+    pub fn font_family(mut self, font_family: FontFamily) -> Self {
+        self.font_family = font_family;
+        self
+    }
+
+    /// Sets the monospace font size in logical pixels.
+    pub fn font_size(mut self, font_size: f32) -> Self {
+        self.font_size = font_size.max(6.0);
+        self
+    }
+
+    /// Sets the uniform inner padding around the terminal grid in logical pixels.
+    pub fn padding(mut self, padding: f32) -> Self {
+        self.padding = padding.max(0.0);
+        self
+    }
+
+    /// Overrides the top inset (useful in standalone macOS windows with a transparent titlebar).
+    pub fn padding_top(mut self, padding_top: f32) -> Self {
+        self.padding_top = Some(padding_top.max(0.0));
+        self
+    }
+
+    /// Draws the terminal title/cwd next to the macOS traffic lights inside the top inset.
+    pub fn show_title_in_inset(mut self, show: bool) -> Self {
+        self.show_title_in_inset = show;
+        self
+    }
+}
+
+impl Widget for TerminalView {
+    fn key(&self) -> Option<Key> {
+        self.widget_key.clone()
+    }
+
+    fn to_element(self, _ctx: &BuildContext) -> AnyElement {
+        TerminalViewElement::from_widget(self).boxed()
+    }
+}
+
+struct ClickRecord {
+    time: Instant,
+    pos: GridPos,
+    count: u8,
+}
+
+struct TerminalViewElement {
+    session: Arc<TerminalSession>,
+    theme: TerminalTheme,
+    font_family: FontFamily,
+    default_font_size: f32,
+    font_size: StdCell<f32>,
+    padding: f32,
+    padding_top: f32,
+    show_title_in_inset: bool,
+    handle_zoom_locally: bool,
+    on_title_change: Option<Rc<dyn Fn(String)>>,
+    on_focus: Option<Rc<dyn Fn()>>,
+    on_exit: Option<Rc<dyn Fn()>>,
+    exit_notified: StdCell<bool>,
+    search_matches: Arc<Vec<SearchMatch>>,
+    active_search_match: Option<usize>,
+    focus_node: FocusNode,
+    focused: StdCell<bool>,
+    blink_origin: StdCell<Instant>,
+    blink_visible: StdCell<bool>,
+    blink_task: StdCell<Option<TaskId>>,
+    last_painted_cursor_vis: StdCell<bool>,
+    last_size: StdCell<ResolvedSize>,
+    bounds: InteractionBounds,
+    last_grid: StdCell<(usize, usize)>,
+    /// Cached `(cell_w, cell_h, baseline_offset)`.
+    cell_metrics: StdCell<(f32, f32, f32)>,
+    last_painted_gen: StdCell<u64>,
+    last_painted_focused: StdCell<bool>,
+    last_painted_sel_ver: StdCell<u64>,
+    font_ver: StdCell<u64>,
+    last_painted_font_ver: StdCell<u64>,
+    selection: RefCell<Option<Selection>>,
+    selection_ver: StdCell<u64>,
+    dragging: StdCell<bool>,
+    drag_moved: StdCell<bool>,
+    last_click: RefCell<Option<ClickRecord>>,
+    scroll_remainder_px: StdCell<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZoomAction {
+    In,
+    Out,
+    Reset,
+}
+
+impl TerminalViewElement {
+    const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+    const MEASURE_SAMPLE_100: &'static str = "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM";
+    const MIN_FONT_SIZE: f32 = 8.0;
+    const MAX_FONT_SIZE: f32 = 36.0;
+    const ZOOM_STEP: f32 = 2.0;
+
+    fn from_widget(widget: TerminalView) -> Self {
+        let top_pad = widget.padding_top.unwrap_or(widget.padding);
+        let focus_node = FocusNode::new();
+        // Keep Tab and Shift+Tab inside the terminal for shell completion and TUI navigation,
+        // and grab focus immediately when mounted unless an overlay (like SearchBar) owns focus.
+        focus_node.set_claims_tab(true);
+        focus_node.set_holds_tab(true);
+        if widget.auto_focus {
+            focus_node.request_focus();
+        }
+        Self {
+            session: widget.session,
+            theme: widget.theme,
+            font_family: widget.font_family,
+            default_font_size: widget.font_size,
+            font_size: StdCell::new(widget.font_size),
+            padding: widget.padding,
+            padding_top: top_pad,
+            show_title_in_inset: widget.show_title_in_inset,
+            handle_zoom_locally: widget.handle_zoom_locally,
+            on_title_change: widget.on_title_change,
+            on_focus: widget.on_focus,
+            on_exit: widget.on_exit,
+            exit_notified: StdCell::new(false),
+            search_matches: widget.search_matches,
+            active_search_match: widget.active_search_match,
+            focus_node,
+            focused: StdCell::new(true),
+            blink_origin: StdCell::new(Instant::now()),
+            blink_visible: StdCell::new(true),
+            blink_task: StdCell::new(None),
+            last_painted_cursor_vis: StdCell::new(true),
+            last_size: StdCell::new(ResolvedSize::default()),
+            bounds: InteractionBounds::new(),
+            last_grid: StdCell::new((0, 0)),
+            cell_metrics: StdCell::new((0.0, 0.0, 0.0)),
+            last_painted_gen: StdCell::new(0),
+            last_painted_focused: StdCell::new(false),
+            last_painted_sel_ver: StdCell::new(0),
+            font_ver: StdCell::new(0),
+            last_painted_font_ver: StdCell::new(0),
+            selection: RefCell::new(None),
+            selection_ver: StdCell::new(0),
+            dragging: StdCell::new(false),
+            drag_moved: StdCell::new(false),
+            last_click: RefCell::new(None),
+            scroll_remainder_px: StdCell::new(0.0),
+        }
+    }
+
+    fn apply_zoom(&self, action: ZoomAction) -> bool {
+        let current = self.font_size.get();
+        let next = match action {
+            ZoomAction::In => (current + Self::ZOOM_STEP).min(Self::MAX_FONT_SIZE),
+            ZoomAction::Out => (current - Self::ZOOM_STEP).max(Self::MIN_FONT_SIZE),
+            ZoomAction::Reset => self.default_font_size,
+        };
+        if (next - current).abs() < f32::EPSILON {
+            return false;
+        }
+        self.font_size.set(next);
+        self.cell_metrics.set((0.0, 0.0, 0.0));
+        self.font_ver.set(self.font_ver.get().wrapping_add(1));
+        true
+    }
+
+    fn resolve_cell_metrics(&self, ctx: &BuildContext) -> (f32, f32, f32) {
+        let cached = self.cell_metrics.get();
+        if cached.0 > 0.0 && cached.1 > 0.0 {
+            return cached;
+        }
+        let font_size = self.font_size.get();
+        let metrics = ctx.canvas.measure_text_metrics_styled(
+            "M",
+            font_size,
+            1000.0,
+            self.font_family,
+            FontStyle::Normal,
+            400,
+        );
+        // Measure a 100-char run so accumulated advance and sidebearings are exact.
+        let run_w = ctx.canvas.measure_text_styled(
+            Self::MEASURE_SAMPLE_100,
+            font_size,
+            self.font_family,
+            FontStyle::Normal,
+            400,
+        );
+        let cell_w = if run_w > 100.0 {
+            run_w / 100.0
+        } else if metrics.width > 1.0 {
+            metrics.width
+        } else {
+            (font_size * 0.6).max(6.0)
+        };
+        let cell_h = if metrics.line_height > font_size * 0.8 {
+            metrics.line_height.ceil()
+        } else {
+            (font_size * 1.35).ceil().max(10.0)
+        };
+        let baseline = if metrics.ascent > 1.0 {
+            metrics.ascent
+        } else {
+            font_size * 0.82
+        };
+        self.cell_metrics.set((cell_w, cell_h, baseline));
+        (cell_w, cell_h, baseline)
+    }
+
+    fn sync_grid_size(&self, logical_w: f32, logical_h: f32, cell_w: f32, cell_h: f32) {
+        // Reserve a small horizontal margin so subpixel rounding never clips the last column.
+        let usable_w = (logical_w - self.padding * 2.0 - 2.0).max(cell_w);
+        let usable_h = (logical_h - self.padding_top - self.padding).max(cell_h);
+        let cols = (usable_w / cell_w).floor().max(1.0) as usize;
+        let rows = (usable_h / cell_h).floor().max(1.0) as usize;
+        if (rows, cols) != self.last_grid.get() {
+            self.last_grid.set((rows, cols));
+            let _ = self.session.resize(rows, cols);
+        }
+    }
+
+    fn bump_selection_ver(&self) {
+        self.selection_ver.set(self.selection_ver.get().wrapping_add(1));
+    }
+
+    fn clear_selection(&self) {
+        if self.selection.borrow_mut().take().is_some() {
+            self.bump_selection_ver();
+        }
+    }
+
+    /// Maps window-local pointer coordinates to `(visible_row, col)` clamped to grid bounds.
+    fn point_to_cell(&self, pos: Vec2d) -> Option<(usize, usize)> {
+        let (cell_w, cell_h, _) = self.cell_metrics.get();
+        if cell_w <= 0.0 || cell_h <= 0.0 {
+            return None;
+        }
+        let (rows, cols) = self.session.with_terminal(|t| (t.rows(), t.cols()));
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let origin = self
+            .bounds
+            .pos_start_end()
+            .map(|(start, _)| start)
+            .unwrap_or(Vec2d { x: 0.0, y: 0.0 });
+        let col = ((pos.x - origin.x - self.padding) / cell_w)
+            .floor()
+            .max(0.0) as usize;
+        let row = ((pos.y - origin.y - self.padding_top) / cell_h)
+            .floor()
+            .max(0.0) as usize;
+        Some((row.min(rows - 1), col.min(cols - 1)))
+    }
+
+    fn resolve_cell_colors(&self, style: CellStyle) -> ([u8; 4], [u8; 4], bool) {
+        let mut fg = self.theme.resolve(style.fg, true);
+        let mut bg = self.theme.resolve(style.bg, false);
+        let mut has_bg = style.bg != TermColor::Default;
+
+        if style.flags.contains(CellFlags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+            has_bg = true;
+        }
+        if style.flags.contains(CellFlags::DIM) {
+            fg[3] = ((fg[3] as u16 * 170) / 255) as u8;
+        }
+        if style.flags.contains(CellFlags::HIDDEN) {
+            fg[3] = 0;
+        }
+        (fg, bg, has_bg)
+    }
+
+    const CURSOR_BLINK_HALF_PERIOD: Duration = Duration::from_millis(530);
+
+    fn ensure_blink_ticker(&self) {
+        if self.blink_task.get().is_some() {
+            return;
+        }
+        let Some(venus) = Venus::current() else {
+            return;
+        };
+        let mut ticker = venus.interval(Self::CURSOR_BLINK_HALF_PERIOD);
+        let task_id = venus.spawn(async move {
+            while ticker.tick().await.is_ok() {
+                aimer::events::window::request_animation_frame();
+            }
+        });
+        self.blink_task.set(Some(task_id));
+    }
+
+    fn stop_blink_ticker(&self) {
+        if let Some(task_id) = self.blink_task.take() {
+            if let Some(venus) = Venus::current() {
+                venus.abort(task_id);
+            }
+        }
+    }
+
+    fn reset_cursor_blink(&self) {
+        self.blink_origin.set(Instant::now());
+        self.blink_visible.set(true);
+    }
+
+    fn tick_cursor_blink(&self) {
+        let elapsed = Instant::now().saturating_duration_since(self.blink_origin.get());
+        let half_ms = Self::CURSOR_BLINK_HALF_PERIOD.as_millis();
+        let visible = (elapsed.as_millis() / half_ms) % 2 == 0;
+        self.blink_visible.set(visible);
+    }
+
+    fn drain_host_events(&self) {
+        let events = self.session.with_terminal_mut(|t| t.take_events());
+        for ev in events {
+            match ev {
+                TerminalEvent::ClipboardSet(text) => {
+                    let _ = aimer::native::clipboard::set_text(&text);
+                }
+                TerminalEvent::TitleChanged(title) => {
+                    if let Some(cb) = &self.on_title_change {
+                        cb(title);
+                    }
+                }
+                TerminalEvent::CwdChanged(_) | TerminalEvent::Bell => {}
+            }
+        }
+    }
+}
+
+impl LayoutElement for TerminalViewElement {
+    fn computed_size(&self, ctx: &BuildContext) -> ResolvedSize {
+        let size = ResolvedSize {
+            width: ctx.parent_size.width.max(100.0),
+            height: ctx.parent_size.height.max(60.0),
+        };
+        self.last_size.set(size);
+        size
+    }
+
+    fn content_size(&self, ctx: &BuildContext) -> ResolvedSize {
+        self.computed_size(ctx)
+    }
+
+    fn pos_start_end(&self) -> Option<(Vec2d, Vec2d)> {
+        self.bounds.pos_start_end()
+    }
+}
+
+impl Drawable for TerminalViewElement {
+    fn update(&self, ctx: &BuildContext) {
+        let size = self.computed_size(ctx);
+        let scale = ctx.scale.max(1.0);
+        let logical_w = size.width / scale;
+        let logical_h = size.height / scale;
+        self.bounds.measure(&ctx.canvas, scale, size.width, size.height);
+        let (cell_w, cell_h, _) = self.resolve_cell_metrics(ctx);
+        self.sync_grid_size(logical_w, logical_h, cell_w, cell_h);
+        self.drain_host_events();
+
+        if !self.session.is_running() && !self.exit_notified.replace(true) {
+            if let Some(cb) = &self.on_exit {
+                cb();
+            }
+        }
+
+        if self.focused.get() {
+            self.tick_cursor_blink();
+            self.ensure_blink_ticker();
+        } else {
+            self.stop_blink_ticker();
+        }
+    }
+
+    fn interaction_size(&self, ctx: &BuildContext) -> Option<ResolvedSize> {
+        Some(self.computed_size(ctx))
+    }
+
+    fn adopt_interaction_source(&self, source: InteractionSource) {
+        self.bounds.adopt(source);
+    }
+
+    fn can_paint(&self, _ctx: &BuildContext) -> bool {
+        true
+    }
+
+    fn paint_needs_recording(&self, _ctx: &BuildContext) -> bool {
+        self.session.generation() != self.last_painted_gen.get()
+            || self.focused.get() != self.last_painted_focused.get()
+            || self.selection_ver.get() != self.last_painted_sel_ver.get()
+            || self.font_ver.get() != self.last_painted_font_ver.get()
+            || self.blink_visible.get() != self.last_painted_cursor_vis.get()
+    }
+
+    fn paint(&self, ctx: &BuildContext) {
+        let size = self.computed_size(ctx);
+        let scale = ctx.scale.max(1.0);
+        let logical_w = size.width / scale;
+        let logical_h = size.height / scale;
+        let (cell_w, cell_h, baseline) = self.resolve_cell_metrics(ctx);
+        let canvas = Canvas::of(ctx);
+
+        // Background fill for the entire viewport (including behind transparent titlebar).
+        canvas.fill_rect(
+            Rect::new(0.0, 0.0, logical_w, logical_h),
+            self.theme.background,
+        );
+
+        let origin_x = self.padding;
+        let origin_y = self.padding_top;
+        let focused = self.focused.get();
+        let active_sel = *self.selection.borrow();
+
+        // Reusable run buffer avoids per-run heap allocations while coalescing styled spans.
+        let mut run_text = String::with_capacity(128);
+
+        let gen_now = self.session.generation();
+        self.session.with_terminal_mut(|term| {
+            // Optional title label next to macOS traffic lights in standalone mode.
+            if self.show_title_in_inset && self.padding_top >= 28.0 {
+                let label = if !term.title().is_empty() {
+                    term.title()
+                } else {
+                    "Saltty"
+                };
+                let title_color = self.theme.title_muted;
+                // Align cap-height midpoint with macOS traffic lights (y=14, height=12 -> center=20).
+                let title_baseline = 20.0 + 12.5 * 0.36;
+                canvas.draw_text_styled(
+                    Arc::<str>::from(label),
+                    CupidVec2d::new(80.0, title_baseline),
+                    12.5,
+                    RenderColor::rgba8(
+                        title_color[0],
+                        title_color[1],
+                        title_color[2],
+                        title_color[3],
+                    ),
+                    Some((logical_w - 100.0).max(40.0)),
+                    None,
+                    TextOverflowMode::Ellipsis,
+                    TextHorizontalAlign::Left,
+                    FontFamily::SANS_SERIF,
+                    FontStyle::Normal,
+                    400,
+                    None,
+                    true,
+                );
+            }
+
+            let rows = term.rows();
+            let cols = term.cols();
+
+            for r in 0..rows {
+                let Some(row) = term.visible_row(r) else {
+                    continue;
+                };
+                let y = origin_y + (r as f32) * cell_h;
+                let cells = row.cells();
+                let mut c = 0usize;
+
+                while c < cols && c < cells.len() {
+                    let first = cells[c];
+                    if first.style.flags.is_wide_spacer() {
+                        c += 1;
+                        continue;
+                    }
+
+                    let run_style = first.style;
+                    let run_start = c;
+                    run_text.clear();
+
+                    while c < cols && c < cells.len() {
+                        let cell = cells[c];
+                        if cell.style.flags.is_wide_spacer() {
+                            c += 1;
+                            continue;
+                        }
+                        if cell.style.fg != run_style.fg
+                            || cell.style.bg != run_style.bg
+                            || cell.style.flags.without(CellFlags::WIDE_CHAR)
+                                != run_style.flags.without(CellFlags::WIDE_CHAR)
+                        {
+                            break;
+                        }
+                        run_text.push(cell.c);
+                        c += if cell.style.flags.is_wide() { 2 } else { 1 };
+                    }
+
+                    let run_cols = c - run_start;
+                    let x = origin_x + (run_start as f32) * cell_w;
+                    let w = (run_cols as f32) * cell_w;
+                    let (fg, bg, has_bg) = self.resolve_cell_colors(run_style);
+
+                    if has_bg {
+                        canvas.fill_rect(Rect::new(x, y, w, cell_h), bg);
+                    }
+
+                    if run_text.bytes().any(|b| b != b' ') {
+                        let font_weight = if run_style.flags.contains(CellFlags::BOLD) {
+                            700
+                        } else {
+                            400
+                        };
+                        let font_style = if run_style.flags.contains(CellFlags::ITALIC) {
+                            FontStyle::Italic
+                        } else {
+                            FontStyle::Normal
+                        };
+                        canvas.draw_text_styled(
+                            Arc::<str>::from(run_text.as_str()),
+                            CupidVec2d::new(x, y + baseline),
+                            self.font_size.get(),
+                            RenderColor::rgba8(fg[0], fg[1], fg[2], fg[3]),
+                            None,
+                            None,
+                            TextOverflowMode::Clip,
+                            TextHorizontalAlign::Left,
+                            self.font_family,
+                            font_style,
+                            font_weight,
+                            None,
+                            true,
+                        );
+                    }
+
+                    if run_style.flags.contains(CellFlags::UNDERLINE)
+                        || run_style.flags.contains(CellFlags::DOUBLE_UNDERLINE)
+                    {
+                        canvas.fill_rect(Rect::new(x, y + cell_h - 2.0, w, 1.0), fg);
+                    }
+                    if run_style.flags.contains(CellFlags::STRIKETHROUGH) {
+                        canvas.fill_rect(Rect::new(x, y + cell_h * 0.5, w, 1.0), fg);
+                    }
+                }
+
+                // Draw search match highlights for this row.
+                if !self.search_matches.is_empty() {
+                    let abs_row = term.visible_to_abs_row(r);
+                    for (m_idx, m) in self.search_matches.iter().enumerate() {
+                        if m.abs_row != abs_row {
+                            continue;
+                        }
+                        let sx = origin_x + (m.start_col as f32) * cell_w;
+                        let sw = ((m.end_col.saturating_sub(m.start_col) + 1) as f32) * cell_w;
+                        let is_active = self.active_search_match == Some(m_idx);
+                        let color = if is_active {
+                            [244, 114, 182, 165]
+                        } else {
+                            [245, 194, 78, 85]
+                        };
+                        canvas.fill_rect(Rect::new(sx, y, sw, cell_h), color);
+                    }
+                }
+
+                // Draw selection overlay for this row as a single coalesced rect.
+                if let Some(sel) = active_sel {
+                    let abs_row = term.visible_to_abs_row(r);
+                    let mut sel_start: Option<usize> = None;
+                    let mut sel_end: usize = 0;
+                    for col_idx in 0..cols {
+                        if sel.contains(abs_row, col_idx) {
+                            if sel_start.is_none() {
+                                sel_start = Some(col_idx);
+                            }
+                            sel_end = col_idx;
+                        }
+                    }
+                    if let Some(s) = sel_start {
+                        let sx = origin_x + (s as f32) * cell_w;
+                        let sw = ((sel_end - s + 1) as f32) * cell_w;
+                        canvas.fill_rect(Rect::new(sx, y, sw, cell_h), self.theme.selection);
+                    }
+                }
+            }
+
+            // Draw cursor when on live viewport and cursor is visible (respecting blink while focused).
+            let cursor_blink_on = !focused || self.blink_visible.get();
+            if term.viewport_offset() == 0 && term.modes().cursor_visible && cursor_blink_on {
+                let cursor = term.cursor();
+                if cursor.row < rows && cursor.col < cols {
+                    let cx = origin_x + (cursor.col as f32) * cell_w;
+                    let cy = origin_y + (cursor.row as f32) * cell_h;
+                    let color = self.theme.cursor;
+
+                    match term.modes().cursor_shape {
+                        CursorShape::Block => {
+                            if focused {
+                                canvas.fill_rect(
+                                    Rect::new(cx, cy, cell_w, cell_h),
+                                    [color[0], color[1], color[2], 190],
+                                );
+                            } else {
+                                canvas.fill_rect_with_border(
+                                    Rect::new(cx, cy, cell_w, cell_h),
+                                    RenderColor::transparent(),
+                                    [0.0; 4],
+                                    1.0,
+                                    RenderColor::rgba8(color[0], color[1], color[2], color[3]),
+                                );
+                            }
+                        }
+                        CursorShape::Underline => {
+                            canvas.fill_rect(
+                                Rect::new(cx, cy + cell_h - 2.0, cell_w, 2.0),
+                                color,
+                            );
+                        }
+                        CursorShape::Beam => {
+                            canvas.fill_rect(Rect::new(cx, cy, 2.0, cell_h), color);
+                        }
+                    }
+                }
+            }
+
+            // Draw a subtle vertical scrollbar thumb when scrolled up in history.
+            let sb_len = term.scrollback_len();
+            let vp_offset = term.viewport_offset();
+            if sb_len > 0 && vp_offset > 0 {
+                let track_top = origin_y;
+                let track_h = (logical_h - origin_y - self.padding).max(20.0);
+                let total_lines = (sb_len + rows) as f32;
+                let thumb_h = ((rows as f32 / total_lines) * track_h).clamp(24.0, track_h);
+                let scroll_ratio = 1.0 - (vp_offset as f32 / sb_len as f32);
+                let thumb_y = track_top + scroll_ratio * (track_h - thumb_h);
+                let thumb_w = 4.0;
+                let thumb_x = (logical_w - thumb_w - 3.0).max(0.0);
+                canvas.fill_rect_with_border(
+                    Rect::new(thumb_x, thumb_y, thumb_w, thumb_h),
+                    RenderColor::rgba8(166, 173, 190, 145),
+                    [2.0; 4],
+                    0.0,
+                    RenderColor::transparent(),
+                );
+            }
+
+            term.clear_dirty();
+        });
+
+        self.last_painted_gen.set(gen_now);
+        self.last_painted_focused.set(focused);
+        self.last_painted_sel_ver.set(self.selection_ver.get());
+        self.last_painted_font_ver.set(self.font_ver.get());
+        self.last_painted_cursor_vis.set(self.blink_visible.get());
+    }
+}
+
+impl EventElement for TerminalViewElement {
+    fn event_tree_role(&self) -> EventTreeRole {
+        EventTreeRole::IndexedHitTestBoundary
+    }
+
+    fn focus_node(&self) -> Option<&FocusNode> {
+        Some(&self.focus_node)
+    }
+
+    fn autofocus(&self) -> bool {
+        true
+    }
+
+    fn occludes_pointer_at(&self, _pos: Vec2d) -> bool {
+        true
+    }
+
+    fn on_event(&self, event: &ElementEvent) -> EventResult {
+        match event {
+            ElementEvent::FocusGained => {
+                self.focused.set(true);
+                self.reset_cursor_blink();
+                if let Some(cb) = &self.on_focus {
+                    cb();
+                }
+                EventResult::consumed().with_redraw()
+            }
+            ElementEvent::FocusLost => {
+                self.focused.set(false);
+                self.stop_blink_ticker();
+                EventResult::consumed().with_redraw()
+            }
+            ElementEvent::PointerDown(info) => {
+                // Ignore broadcast PointerDown events outside our own bounds (e.g. titlebar drags).
+                if self.bounds.get_bounds().is_some()
+                    && !self.bounds.is_inside(info.pos.x, info.pos.y)
+                {
+                    return EventResult::ignored();
+                }
+
+                self.focus_node.request_focus();
+                self.focused.set(true);
+                self.reset_cursor_blink();
+                if let Some(cb) = &self.on_focus {
+                    cb();
+                }
+
+                // Leave the transparent titlebar drag band alone for native window dragging.
+                if self.show_title_in_inset && info.pos.y < self.padding_top {
+                    return EventResult::ignored();
+                }
+
+                let Some((vis_row, col)) = self.point_to_cell(info.pos) else {
+                    return EventResult::consumed().with_redraw();
+                };
+                let raw_mods = AimerModifiers::current();
+                // Cmd+Click (macOS) / Ctrl+Click (other) opens OSC 8 hyperlinks or detected URLs.
+                if info.button == PointerButton::Primary && raw_mods.command() {
+                    let link = self.session.with_terminal(|t| t.link_at(vis_row, col));
+                    if let Some(url) = link {
+                        open_external_url(&url);
+                        return EventResult::consumed();
+                    }
+                }
+                let mods = convert_modifiers(raw_mods);
+
+                // Forward to PTY when mouse tracking is active and Shift is not held.
+                let mouse_report = self.session.with_terminal(|term| {
+                    if term.modes().mouse_mode != MouseMode::None && !mods.shift {
+                        convert_pointer_button(info.button).and_then(|btn| {
+                            encode_mouse(btn, MouseAction::Press, vis_row, col, mods, term.modes())
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if let Some(bytes) = mouse_report {
+                    let _ = self.session.write_bytes(&bytes);
+                    return EventResult::consumed();
+                }
+
+                if info.button != PointerButton::Primary {
+                    return EventResult::consumed();
+                }
+
+                let abs_row = self.session.with_terminal(|t| t.visible_to_abs_row(vis_row));
+                let pos = GridPos { abs_row, col };
+                let now = Instant::now();
+
+                let click_count = {
+                    let mut last = self.last_click.borrow_mut();
+                    let next = match *last {
+                        Some(ref prev)
+                            if prev.pos == pos
+                                && now.duration_since(prev.time) <= Self::DOUBLE_CLICK_WINDOW =>
+                        {
+                            (prev.count % 3) + 1
+                        }
+                        _ => 1,
+                    };
+                    *last = Some(ClickRecord {
+                        time: now,
+                        pos,
+                        count: next,
+                    });
+                    next
+                };
+
+                let sel = match click_count {
+                    2 => {
+                        let (w_start, w_end) = self.session.with_terminal(|t| {
+                            t.visible_row(vis_row)
+                                .map(|row| word_bounds_at(row, col))
+                                .unwrap_or((col, col))
+                        });
+                        Selection {
+                            anchor: GridPos {
+                                abs_row,
+                                col: w_start,
+                            },
+                            end: GridPos {
+                                abs_row,
+                                col: w_end,
+                            },
+                            mode: SelectionMode::Word,
+                        }
+                    }
+                    3 => Selection::new(pos, SelectionMode::Line),
+                    _ => Selection::new(pos, SelectionMode::Char),
+                };
+
+                *self.selection.borrow_mut() = Some(sel);
+                self.bump_selection_ver();
+                self.dragging.set(true);
+                self.drag_moved.set(click_count > 1);
+                EventResult::consumed().with_redraw()
+            }
+            ElementEvent::PointerMove(info) => {
+                if !self.dragging.get() {
+                    return EventResult::ignored();
+                }
+                let Some((vis_row, col)) = self.point_to_cell(info.pos) else {
+                    return EventResult::ignored();
+                };
+                let abs_row = self.session.with_terminal(|t| t.visible_to_abs_row(vis_row));
+                let mut sel_ref = self.selection.borrow_mut();
+                if let Some(sel) = sel_ref.as_mut() {
+                    let next_end = GridPos { abs_row, col };
+                    if sel.end != next_end {
+                        sel.end = next_end;
+                        self.drag_moved.set(true);
+                        self.bump_selection_ver();
+                        return EventResult::consumed().with_redraw();
+                    }
+                }
+                EventResult::consumed()
+            }
+            ElementEvent::PointerUp(info) => {
+                let mods = convert_modifiers(AimerModifiers::current());
+                if let Some((vis_row, col)) = self.point_to_cell(info.pos) {
+                    let mouse_report = self.session.with_terminal(|term| {
+                        if term.modes().mouse_mode != MouseMode::None && !mods.shift {
+                            convert_pointer_button(info.button).and_then(|btn| {
+                                encode_mouse(
+                                    btn,
+                                    MouseAction::Release,
+                                    vis_row,
+                                    col,
+                                    mods,
+                                    term.modes(),
+                                )
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(bytes) = mouse_report {
+                        let _ = self.session.write_bytes(&bytes);
+                    }
+                }
+
+                if self.dragging.replace(false) && !self.drag_moved.get() {
+                    // A plain click without dragging clears any active selection.
+                    self.clear_selection();
+                    return EventResult::consumed().with_redraw();
+                }
+                EventResult::consumed()
+            }
+            ElementEvent::Scroll { delta, .. } => {
+                // Aimer's wheel normalizer delivers both `Line` and `Pixel` deltas in logical pixels.
+                // Do not reset `scroll_remainder_px` on `TouchPhase::Started`: Aimer's smoother
+                // emits short `Started -> Moved -> Ended` bursts whose sub-line deltas must
+                // accumulate smoothly across bursts (direction reversal resets automatically).
+                let cell_h = self.cell_metrics.get().1.max(12.0);
+                let mut rem = self.scroll_remainder_px.get();
+                let lines = accumulate_scroll_lines(&mut rem, delta.y, cell_h);
+                self.scroll_remainder_px.set(rem);
+
+                note_scroll_used();
+                if lines != 0 {
+                    let mods = convert_modifiers(AimerModifiers::current());
+                    let forwarded = self.session.with_terminal(|term| {
+                        if term.modes().mouse_mode != MouseMode::None && !mods.shift {
+                            let btn = if lines > 0 {
+                                MouseButton::WheelUp
+                            } else {
+                                MouseButton::WheelDown
+                            };
+                            let cursor = term.cursor();
+                            let count = lines.unsigned_abs().min(10);
+                            let mut buf = Vec::new();
+                            for _ in 0..count {
+                                if let Some(b) = encode_mouse(
+                                    btn,
+                                    MouseAction::Press,
+                                    cursor.row,
+                                    cursor.col,
+                                    mods,
+                                    term.modes(),
+                                ) {
+                                    buf.extend_from_slice(&b);
+                                }
+                            }
+                            Some(buf)
+                        } else {
+                            None
+                        }
+                    });
+
+                    if let Some(bytes) = forwarded {
+                        let _ = self.session.write_bytes(&bytes);
+                        return EventResult::consumed();
+                    }
+
+                    self.session.with_terminal_mut(|term| {
+                        term.scroll_viewport(lines);
+                    });
+                    self.session.mark_dirty();
+                    return EventResult::consumed().with_redraw();
+                }
+                EventResult::consumed()
+            }
+            ElementEvent::CharInput {
+                ch,
+                action,
+                modifiers,
+            } => {
+                if !matches!(action, KeyAction::Pressed | KeyAction::Repeat) {
+                    return EventResult::ignored();
+                }
+                if let Some(zoom) = zoom_action_for_char(*ch, *modifiers) {
+                    if !self.handle_zoom_locally {
+                        return EventResult::ignored();
+                    }
+                    if self.apply_zoom(zoom) {
+                        return EventResult::consumed().with_redraw();
+                    }
+                    return EventResult::consumed();
+                }
+                // Copy shortcut (Cmd+C on macOS, Ctrl+Shift+C elsewhere).
+                let is_copy = if cfg!(target_vendor = "apple") {
+                    modifiers.meta && (*ch == 'c' || *ch == 'C')
+                } else {
+                    modifiers.ctrl && modifiers.shift && (*ch == 'c' || *ch == 'C')
+                };
+                if is_copy {
+                    if let Some(sel) = *self.selection.borrow() {
+                        let text = self.session.with_terminal(|t| t.extract_selection(&sel));
+                        if !text.is_empty() {
+                            let _ = aimer::native::clipboard::set_text(&text);
+                        }
+                        return EventResult::consumed();
+                    }
+                }
+
+                // Paste shortcut (Cmd+V on macOS, Ctrl+Shift+V elsewhere).
+                let is_paste = if cfg!(target_vendor = "apple") {
+                    modifiers.meta && (*ch == 'v' || *ch == 'V')
+                } else {
+                    modifiers.ctrl && modifiers.shift && (*ch == 'v' || *ch == 'V')
+                };
+                if is_paste {
+                    if let Ok(text) = aimer::native::clipboard::get_text() {
+                        self.clear_selection();
+                        self.session.with_terminal_mut(|t| t.reset_viewport());
+                        let _ = self.session.send_paste(&text);
+                        self.session.mark_dirty();
+                        return EventResult::consumed().with_redraw();
+                    }
+                }
+
+                // Let other OS command shortcuts pass through on macOS.
+                if cfg!(target_vendor = "apple") && modifiers.meta {
+                    return EventResult::ignored();
+                }
+                self.clear_selection();
+                self.reset_cursor_blink();
+                self.session.with_terminal_mut(|t| t.reset_viewport());
+                let _ = self
+                    .session
+                    .send_key(TermKey::Char(*ch), convert_modifiers(*modifiers));
+                EventResult::consumed().with_redraw()
+            }
+            ElementEvent::TextInput {
+                text,
+                action,
+                modifiers,
+            } => {
+                if !matches!(action, KeyAction::Pressed | KeyAction::Repeat) {
+                    return EventResult::ignored();
+                }
+                if cfg!(target_vendor = "apple") && modifiers.meta {
+                    return EventResult::ignored();
+                }
+                self.clear_selection();
+                self.reset_cursor_blink();
+                self.session.with_terminal_mut(|t| t.reset_viewport());
+                let _ = self.session.write_bytes(text.as_bytes());
+                EventResult::consumed().with_redraw()
+            }
+            ElementEvent::KeyInput {
+                key,
+                action,
+                modifiers,
+            } => {
+                if !matches!(action, KeyAction::Pressed | KeyAction::Repeat) {
+                    return EventResult::ignored();
+                }
+
+                // Aimer delivers modified letter chords (Cmd+C, Cmd+V, Ctrl+C, etc.) as
+                // `KeyInput { key: NamedKey::Other(s) }`.
+                if let NamedKey::Other(name) = key {
+                    let mut chars = name.chars();
+                    if let (Some(ch), None) = (chars.next(), chars.next()) {
+                        if let Some(zoom) = zoom_action_for_char(ch, *modifiers) {
+                            if !self.handle_zoom_locally {
+                                return EventResult::ignored();
+                            }
+                            if self.apply_zoom(zoom) {
+                                return EventResult::consumed().with_redraw();
+                            }
+                            return EventResult::consumed();
+                        }
+                        let is_copy = if cfg!(target_vendor = "apple") {
+                            modifiers.meta && (ch == 'c' || ch == 'C')
+                        } else {
+                            modifiers.ctrl && modifiers.shift && (ch == 'c' || ch == 'C')
+                        };
+                        if is_copy {
+                            if let Some(sel) = *self.selection.borrow() {
+                                let text =
+                                    self.session.with_terminal(|t| t.extract_selection(&sel));
+                                if !text.is_empty() {
+                                    let _ = aimer::native::clipboard::set_text(&text);
+                                }
+                                return EventResult::consumed();
+                            }
+                        }
+
+                        let is_paste = if cfg!(target_vendor = "apple") {
+                            modifiers.meta && (ch == 'v' || ch == 'V')
+                        } else {
+                            modifiers.ctrl && modifiers.shift && (ch == 'v' || ch == 'V')
+                        };
+                        if is_paste {
+                            if let Ok(text) = aimer::native::clipboard::get_text() {
+                                self.clear_selection();
+                                self.session.with_terminal_mut(|t| t.reset_viewport());
+                                let _ = self.session.send_paste(&text);
+                                self.session.mark_dirty();
+                                return EventResult::consumed().with_redraw();
+                            }
+                        }
+
+                        if cfg!(target_vendor = "apple") && modifiers.meta {
+                            return EventResult::ignored();
+                        }
+
+                        if modifiers.ctrl || modifiers.alt {
+                            self.clear_selection();
+                            self.session.with_terminal_mut(|t| t.reset_viewport());
+                            let _ = self
+                                .session
+                                .send_key(TermKey::Char(ch), convert_modifiers(*modifiers));
+                            return EventResult::consumed().with_redraw();
+                        }
+                    }
+                }
+
+                // Let macOS Cmd+<named key> shortcuts (e.g. Cmd+Left, Cmd+Right) bubble up.
+                if cfg!(target_vendor = "apple") && modifiers.meta {
+                    return EventResult::ignored();
+                }
+
+                let Some(term_key) = convert_named_key(key) else {
+                    return EventResult::ignored();
+                };
+                self.clear_selection();
+                self.session.with_terminal_mut(|t| t.reset_viewport());
+                let _ = self
+                    .session
+                    .send_key(term_key, convert_modifiers(*modifiers));
+                EventResult::consumed().with_redraw()
+            }
+            _ => EventResult::ignored(),
+        }
+    }
+}
+
+impl Drop for TerminalViewElement {
+    fn drop(&mut self) {
+        self.stop_blink_ticker();
+    }
+}
+
+impl Rebuildable for TerminalViewElement {
+    fn adopt_runtime_state_from(&self, old: &dyn Element) {
+        if let Some(prev) = old.option_any().and_then(|a| a.downcast_ref::<Self>()) {
+            // If parent kept the same configured size, preserve any element-local zoom;
+            // if parent changed the configured size (e.g. SalttyShell zoom), adopt the new size.
+            if (self.default_font_size - prev.default_font_size).abs() < f32::EPSILON {
+                let prev_size = prev.font_size.get();
+                if (prev_size - self.font_size.get()).abs() > f32::EPSILON {
+                    self.font_size.set(prev_size);
+                    self.cell_metrics.set((0.0, 0.0, 0.0));
+                    self.font_ver.set(self.font_ver.get().wrapping_add(1));
+                } else {
+                    self.cell_metrics.set(prev.cell_metrics.get());
+                    self.last_grid.set(prev.last_grid.get());
+                }
+            } else {
+                self.cell_metrics.set((0.0, 0.0, 0.0));
+                self.font_ver.set(self.font_ver.get().wrapping_add(1));
+            }
+            *self.selection.borrow_mut() = *prev.selection.borrow();
+            self.selection_ver.set(prev.selection_ver.get());
+            self.scroll_remainder_px.set(prev.scroll_remainder_px.get());
+            self.focused.set(prev.focused.get());
+        }
+    }
+}
+impl VisitorElement for TerminalViewElement {}
+
+impl Element for TerminalViewElement {
+    fn name(&self) -> &'static str {
+        "TerminalView"
+    }
+}
+
+/// Opens an `http://` or `https://` URL in the OS default browser.
+fn open_external_url(url: &str) {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+}
+
+fn zoom_action_for_char(ch: char, modifiers: AimerModifiers) -> Option<ZoomAction> {
+    if !modifiers.command() || modifiers.alt {
+        return None;
+    }
+    match ch {
+        '+' | '=' => Some(ZoomAction::In),
+        '-' | '_' => Some(ZoomAction::Out),
+        '0' => Some(ZoomAction::Reset),
+        _ => None,
+    }
+}
+
+/// Accumulates sub-line scroll pixel deltas so slow trackpad/momentum ticks never drop.
+fn accumulate_scroll_lines(remainder_px: &mut f32, delta_px: f32, cell_h: f32) -> isize {
+    if delta_px == 0.0 || cell_h <= 0.0 {
+        return 0;
+    }
+    // Reset stale remainder when reversing scroll direction.
+    if (*remainder_px > 0.0 && delta_px < 0.0) || (*remainder_px < 0.0 && delta_px > 0.0) {
+        *remainder_px = 0.0;
+    }
+    let total = *remainder_px + delta_px;
+    let lines = (total / cell_h).trunc() as isize;
+    *remainder_px = total - (lines as f32) * cell_h;
+    lines
+}
+
+fn convert_pointer_button(btn: PointerButton) -> Option<MouseButton> {
+    match btn {
+        PointerButton::Primary => Some(MouseButton::Left),
+        PointerButton::Middle => Some(MouseButton::Middle),
+        PointerButton::Secondary => Some(MouseButton::Right),
+        PointerButton::Other(_) => None,
+    }
+}
+
+fn convert_modifiers(m: AimerModifiers) -> Modifiers {
+    Modifiers {
+        shift: m.shift,
+        ctrl: m.ctrl,
+        alt: m.alt,
+        meta: m.meta,
+    }
+}
+
+fn convert_named_key(key: &NamedKey) -> Option<TermKey> {
+    match key {
+        NamedKey::Backspace => Some(TermKey::Backspace),
+        NamedKey::Delete => Some(TermKey::Delete),
+        NamedKey::ArrowUp => Some(TermKey::Up),
+        NamedKey::ArrowDown => Some(TermKey::Down),
+        NamedKey::ArrowLeft => Some(TermKey::Left),
+        NamedKey::ArrowRight => Some(TermKey::Right),
+        NamedKey::PageUp => Some(TermKey::PageUp),
+        NamedKey::PageDown => Some(TermKey::PageDown),
+        NamedKey::Home => Some(TermKey::Home),
+        NamedKey::End => Some(TermKey::End),
+        NamedKey::Enter => Some(TermKey::Enter),
+        NamedKey::Escape => Some(TermKey::Escape),
+        NamedKey::Tab => Some(TermKey::Tab),
+        NamedKey::Other(name) => match name.as_str() {
+            "Insert" => Some(TermKey::Insert),
+            "F1" => Some(TermKey::F(1)),
+            "F2" => Some(TermKey::F(2)),
+            "F3" => Some(TermKey::F(3)),
+            "F4" => Some(TermKey::F(4)),
+            "F5" => Some(TermKey::F(5)),
+            "F6" => Some(TermKey::F(6)),
+            "F7" => Some(TermKey::F(7)),
+            "F8" => Some(TermKey::F(8)),
+            "F9" => Some(TermKey::F(9)),
+            "F10" => Some(TermKey::F(10)),
+            "F11" => Some(TermKey::F(11)),
+            "F12" => Some(TermKey::F(12)),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty::PtyConfig;
+    use aimer::AimerApp;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn renders_terminal_view_in_headless_aimer_app() {
+        let mut cfg = PtyConfig::new(10, 40);
+        cfg.program = Some("/bin/sh".to_string());
+        cfg.args = vec!["-c".to_string(), "printf 'saltty headless\\n'".to_string()];
+
+        let session = Arc::new(TerminalSession::spawn(cfg, None).expect("spawn /bin/sh"));
+        let mut app = AimerApp::start_headless(TerminalView::new(Arc::clone(&session)));
+        app.render_frame();
+
+        let (rows, cols) = session.with_terminal(|t| (t.rows(), t.cols()));
+        assert!(rows > 0 && cols > 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn terminal_view_holds_tab_and_shift_tab_for_shell_completion() {
+        let mut cfg = PtyConfig::new(6, 40);
+        cfg.program = Some("/bin/sh".to_string());
+        cfg.args = vec!["-c".to_string(), "true".to_string()];
+        let session = Arc::new(TerminalSession::spawn(cfg, None).expect("spawn /bin/sh"));
+
+        let elem = TerminalViewElement::from_widget(TerminalView::new(session));
+        let node = elem.focus_node().expect("TerminalView must expose FocusNode");
+        assert!(node.claims_tab(), "TerminalView must claim Tab for shell completion");
+        assert!(node.holds_tab(), "TerminalView must hold Shift+Tab for shell completion");
+    }
+
+    #[test]
+    fn accumulates_small_trackpad_scroll_deltas_smoothly() {
+        let mut rem = 0.0f32;
+        let mut total_lines = 0isize;
+        // Ten 3px ticks with 18px line height -> 30px total -> 1 line + 12px remainder.
+        for _ in 0..10 {
+            total_lines += accumulate_scroll_lines(&mut rem, 3.0, 18.0);
+        }
+        assert_eq!(total_lines, 1);
+        assert!((rem - 12.0).abs() < 1e-4);
+
+        // Two more 3px ticks -> +6px -> 18px -> 1 more line, 0 remainder.
+        total_lines += accumulate_scroll_lines(&mut rem, 3.0, 18.0);
+        total_lines += accumulate_scroll_lines(&mut rem, 3.0, 18.0);
+        assert_eq!(total_lines, 2);
+        assert!(rem.abs() < 1e-4);
+
+        // Reversing direction clears stale remainder immediately.
+        rem = 10.0;
+        let rev = accumulate_scroll_lines(&mut rem, -18.0, 18.0);
+        assert_eq!(rev, -1);
+        assert!(rem.abs() < 1e-4);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn scrolls_terminal_viewport_on_mouse_wheel_in_headless_app() {
+        use aimer::quiver::winit::dpi::PhysicalPosition;
+        use aimer::quiver::winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent};
+
+        let mut cfg = PtyConfig::new(5, 40);
+        cfg.program = Some("/bin/sh".to_string());
+        cfg.args = vec!["-c".to_string(), "true".to_string()];
+        let session = Arc::new(TerminalSession::spawn(cfg, None).expect("spawn /bin/sh"));
+
+        let mut app = AimerApp::start_headless(TerminalView::new(Arc::clone(&session)));
+        app.render_frame();
+
+        // Populate scrollback deterministically so viewport_offset can scroll up.
+        session.with_terminal_mut(|t| {
+            for i in 0..80 {
+                t.feed(format!("line {i}\r\n").as_bytes());
+            }
+        });
+        assert!(session.with_terminal(|t| t.scrollback_len()) > 10);
+
+        app.send_window_event(WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(100.0, 100.0),
+        });
+        app.send_window_event(WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 60.0)),
+            phase: TouchPhase::Moved,
+        });
+        app.render_frame();
+
+        let offset = session.with_terminal(|t| t.viewport_offset());
+        assert!(offset > 0, "expected scroll up to increase viewport_offset, got {offset}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn zoom_shortcuts_in_out_reset_and_clamp_font_size() {
+        let mut cfg = PtyConfig::new(6, 40);
+        cfg.program = Some("/bin/sh".to_string());
+        cfg.args = vec!["-c".to_string(), "true".to_string()];
+        let session = Arc::new(TerminalSession::spawn(cfg, None).expect("spawn /bin/sh"));
+
+        let elem = TerminalViewElement::from_widget(TerminalView::new(session).font_size(14.0));
+        let cmd = AimerModifiers {
+            meta: cfg!(target_vendor = "apple"),
+            ctrl: !cfg!(target_vendor = "apple"),
+            ..AimerModifiers::default()
+        };
+
+        let res_in = elem.on_event(&ElementEvent::KeyInput {
+            key: NamedKey::Other("=".to_string()),
+            action: KeyAction::Pressed,
+            modifiers: cmd,
+        });
+        assert!(res_in.is_consumed() && res_in.needs_redraw());
+        assert_eq!(elem.font_size.get(), 16.0);
+
+        let res_out = elem.on_event(&ElementEvent::KeyInput {
+            key: NamedKey::Other("-".to_string()),
+            action: KeyAction::Pressed,
+            modifiers: cmd,
+        });
+        assert!(res_out.is_consumed() && res_out.needs_redraw());
+        assert_eq!(elem.font_size.get(), 14.0);
+
+        // Zoom out past minimum clamps at MIN_FONT_SIZE.
+        for _ in 0..20 {
+            let _ = elem.apply_zoom(ZoomAction::Out);
+        }
+        assert_eq!(elem.font_size.get(), TerminalViewElement::MIN_FONT_SIZE);
+
+        // Reset restores default size.
+        let res_reset = elem.on_event(&ElementEvent::KeyInput {
+            key: NamedKey::Other("0".to_string()),
+            action: KeyAction::Pressed,
+            modifiers: cmd,
+        });
+        assert!(res_reset.is_consumed() && res_reset.needs_redraw());
+        assert_eq!(elem.font_size.get(), 14.0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ignores_pointer_down_outside_bounds_for_titlebar_drag() {
+        use aimer::events::pointer::{PointerInfo, PointerSource};
+
+        let mut cfg = PtyConfig::new(6, 40);
+        cfg.program = Some("/bin/sh".to_string());
+        cfg.args = vec!["-c".to_string(), "true".to_string()];
+        let session = Arc::new(TerminalSession::spawn(cfg, None).expect("spawn /bin/sh"));
+
+        let elem = TerminalViewElement::from_widget(TerminalView::new(session));
+        // Terminal starts at y = 40 below the 40px titlebar.
+        elem.bounds.save(1.0, 0.0, 40.0, 890.0, 468.0);
+
+        let titlebar_press = ElementEvent::PointerDown(PointerInfo {
+            pos: Vec2d { x: 300.0, y: 15.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        });
+        assert!(
+            !elem.on_event(&titlebar_press).is_consumed(),
+            "broadcast PointerDown in the titlebar must not be consumed by TerminalView"
+        );
+    }
+}
