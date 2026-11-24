@@ -4,3 +4,12 @@ version = "0.1.0"
 description = "A Terminal emulator that build using Aimer for standalone application and embeded inside the Refractor"
 author = "Cottons29"
 group = "rs.aimer.saltty"
+
+[fonts]
+mono_font = "assets/FiraCode/FiraCodeNerdFontMono-Regular.ttf"
+mono_font_bold = "assets/FiraCode/FiraCodeNerdFontMono-Bold.ttf"
+
+
+[icons]
+source = "assets/icon.png"
+

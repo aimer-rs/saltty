@@ -8,6 +8,10 @@ path="src/main.rs"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
-aimer = {git="https://github.com/Cottons29/aimer.git", branch = "main"}
+# uncomment this if you want to do the local Aimer development
+# aimer = { path = "../aimer", features = ["cupid", "icons"] }
+
+aimer = { git = "https://github.com/aimer-rs/aimer.git", features = ["cupid", "icons"] }
+portable-pty = "0.9.0"
 unicode-width = "0.2.3"
 vte = "0.15.0"

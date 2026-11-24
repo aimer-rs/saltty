@@ -1,10 +1,41 @@
-mod counter;
+pub mod fonts;
+pub mod pty;
+pub mod terminal;
+pub mod widget;
 
+use aimer::native::macos_windowing::MacosWindowing;
 use aimer::*;
-use counter::Counter;
+use widget::SalttyShell;
 
-// this is the entry point of the app
+const DEFAULT_ROWS: usize = 25;
+const DEFAULT_COLS: usize = 100;
+const DEFAULT_WINDOW_WIDTH: u32 = 890;
+const DEFAULT_WINDOW_HEIGHT: u32 = 508;
+
+// Entry point for standalone Saltty.
 #[aimer::main]
 fn main() {
-    AimerApp::start(Counter(2))
+    fonts::register();
+    widget::app_shell::install_menu(&["~"]);
+
+    AimerApp::new()
+        .window(
+            WindowAttr::new()
+                .title("Saltty")
+                .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+        )
+        .setup(|| {
+            MacosWindowing::new()
+                .titlebar_transparent(true)
+                .fullscreen_titlebar_transparent(true)
+                .title_hidden(true)
+                .fullsize_content_view(true)
+                .traffic_light_position(14.0, 14.0)
+                .titlebar_drag_height(40.0)
+                .has_shadow(true)
+                .accepts_first_mouse(true)
+                .install();
+        })
+        .child(SalttyShell::new(DEFAULT_ROWS, DEFAULT_COLS))
+        .run();
 }
