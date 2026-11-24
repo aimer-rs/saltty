@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Saltty
+Comment=Saltty
+Exec=saltty
+Icon=saltty
+Terminal=false
+Type=Application
+Categories=Utility;

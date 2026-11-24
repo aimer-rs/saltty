@@ -1,0 +1,13 @@
+[package]
+name = "saltty"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path="src/main.rs"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+aimer = {git="https://github.com/Cottons29/aimer.git", branch = "main"}
+unicode-width = "0.2.3"
+vte = "0.15.0"

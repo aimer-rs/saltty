@@ -1,0 +1,6 @@
+[package]
+name = "Saltty"
+version = "0.1.0"
+description = "A Terminal emulator that build using Aimer for standalone application and embeded inside the Refractor"
+author = "Cottons29"
+group = "rs.aimer.saltty"
