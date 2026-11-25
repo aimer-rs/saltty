@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use aimer::canvas::{
     Canvas, FontFamily, FontStyle, Rect, RenderColor, TextHorizontalAlign, TextOverflowMode,
 };
+use aimer::console::info;
 use aimer::cupid::utilities::Vec2d as CupidVec2d;
 use aimer::events::element::{
     ElementEvent, KeyAction, Modifiers as AimerModifiers, NamedKey,
@@ -44,6 +45,7 @@ pub struct TerminalView {
     show_title_in_inset: bool,
     handle_zoom_locally: bool,
     auto_focus: bool,
+    drop_hovered: bool,
     on_title_change: Option<Rc<dyn Fn(String)>>,
     on_focus: Option<Rc<dyn Fn()>>,
     on_exit: Option<Rc<dyn Fn()>>,
@@ -65,6 +67,7 @@ impl TerminalView {
             show_title_in_inset: false,
             handle_zoom_locally: true,
             auto_focus: true,
+            drop_hovered: false,
             on_title_change: None,
             on_focus: None,
             on_exit: None,
@@ -77,6 +80,12 @@ impl TerminalView {
     /// Controls whether `TerminalView` requests keyboard focus when mounted (`true` by default).
     pub fn auto_focus(mut self, auto_focus: bool) -> Self {
         self.auto_focus = auto_focus;
+        self
+    }
+
+    /// Highlights the viewport as an active file-drop target without altering layout size.
+    pub fn drop_hovered(mut self, hovered: bool) -> Self {
+        self.drop_hovered = hovered;
         self
     }
 
@@ -185,6 +194,8 @@ struct TerminalViewElement {
     padding_top: f32,
     show_title_in_inset: bool,
     handle_zoom_locally: bool,
+    drop_hovered: bool,
+    last_painted_drop_hovered: StdCell<bool>,
     on_title_change: Option<Rc<dyn Fn(String)>>,
     on_focus: Option<Rc<dyn Fn()>>,
     on_exit: Option<Rc<dyn Fn()>>,
@@ -249,6 +260,8 @@ impl TerminalViewElement {
             padding_top: top_pad,
             show_title_in_inset: widget.show_title_in_inset,
             handle_zoom_locally: widget.handle_zoom_locally,
+            drop_hovered: widget.drop_hovered,
+            last_painted_drop_hovered: StdCell::new(false),
             on_title_change: widget.on_title_change,
             on_focus: widget.on_focus,
             on_exit: widget.on_exit,
@@ -520,6 +533,7 @@ impl Drawable for TerminalViewElement {
             || self.selection_ver.get() != self.last_painted_sel_ver.get()
             || self.font_ver.get() != self.last_painted_font_ver.get()
             || self.blink_visible.get() != self.last_painted_cursor_vis.get()
+            || self.drop_hovered != self.last_painted_drop_hovered.get()
     }
 
     fn paint(&self, ctx: &BuildContext) {
@@ -767,11 +781,23 @@ impl Drawable for TerminalViewElement {
             term.clear_dirty();
         });
 
+        // Paint file-drop highlight overlay directly without affecting layout or grid size.
+        if self.drop_hovered {
+            canvas.fill_rect_with_border(
+                Rect::new(0.0, 0.0, logical_w, logical_h),
+                RenderColor::rgba8(244, 114, 182, 18),
+                [0.0; 4],
+                2.0,
+                RenderColor::rgba8(244, 114, 182, 180),
+            );
+        }
+
         self.last_painted_gen.set(gen_now);
         self.last_painted_focused.set(focused);
         self.last_painted_sel_ver.set(self.selection_ver.get());
         self.last_painted_font_ver.set(self.font_ver.get());
         self.last_painted_cursor_vis.set(self.blink_visible.get());
+        self.last_painted_drop_hovered.set(self.drop_hovered);
     }
 }
 
@@ -795,6 +821,7 @@ impl EventElement for TerminalViewElement {
     fn on_event(&self, event: &ElementEvent) -> EventResult {
         match event {
             ElementEvent::FocusGained => {
+                info!("Focus gain");
                 self.focused.set(true);
                 self.reset_cursor_blink();
                 if let Some(cb) = &self.on_focus {
@@ -803,6 +830,7 @@ impl EventElement for TerminalViewElement {
                 EventResult::consumed().with_redraw()
             }
             ElementEvent::FocusLost => {
+                info!("Focus lost");
                 self.focused.set(false);
                 self.stop_blink_ticker();
                 EventResult::consumed().with_redraw()

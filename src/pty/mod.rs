@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -128,6 +128,24 @@ impl TerminalSession {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // macOS/desktop app bundles often launch without `LANG`/`LC_CTYPE`, causing shells and
+        // tools like `ls` to fall back to the ASCII `C` locale and print `??` for UTF-8 text.
+        #[cfg(not(windows))]
+        {
+            let has_utf8_locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|var| {
+                std::env::var(var)
+                    .map(|v| {
+                        let upper = v.to_ascii_uppercase();
+                        upper.contains("UTF-8") || upper.contains("UTF8")
+                    })
+                    .unwrap_or(false)
+            });
+            if !has_utf8_locale {
+                cmd.env("LANG", "en_US.UTF-8");
+                #[cfg(target_os = "macos")]
+                cmd.env("LC_CTYPE", "UTF-8");
+            }
+        }
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
@@ -307,27 +325,111 @@ impl TerminalSession {
     /// Returns `true` if a child foreground process (other than the idle shell itself)
     /// is currently attached to the PTY.
     pub fn has_running_foreground_process(&self) -> bool {
+        self.foreground_process_pid().is_some()
+    }
+
+    /// Returns the name of the foreground process currently attached to the PTY,
+    /// or `None` when the shell is idle or the process name cannot be resolved.
+    pub fn foreground_process_name(&self) -> Option<String> {
+        let pid = self.foreground_process_pid()?;
+        #[cfg(unix)]
+        {
+            process_name_for_pid(pid)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
+    fn foreground_process_pid(&self) -> Option<i32> {
         if !self.is_running() {
-            return false;
+            return None;
         }
         #[cfg(unix)]
         {
-            let Some(shell_pid) = self.child_pid else {
-                return false;
-            };
-            let Ok(ctrl) = self.control.lock() else {
-                return false;
-            };
+            let shell_pid = self.child_pid?;
+            let ctrl = self.control.lock().ok()?;
             match ctrl.master.process_group_leader() {
-                Some(fg_pgrp) if fg_pgrp > 0 => (fg_pgrp as u32) != shell_pid,
-                _ => false,
+                Some(fg_pgrp) if fg_pgrp > 0 && (fg_pgrp as u32) != shell_pid => Some(fg_pgrp),
+                _ => None,
             }
         }
         #[cfg(not(unix))]
         {
-            false
+            None
         }
     }
+}
+
+fn extract_process_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed);
+    let cleaned = base.strip_prefix('-').unwrap_or(base).trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+#[cfg(unix)]
+fn process_name_via_ps(pid: i32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    extract_process_name(stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn process_name_for_pid(pid: i32) -> Option<String> {
+    // `PROC_PIDPATHINFO_MAXSIZE` on macOS is `4 * MAXPATHLEN` (4096 bytes).
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+    unsafe extern "C" {
+        fn proc_pidpath(pid: i32, buffer: *mut u8, buffersize: u32) -> i32;
+    }
+    let mut buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
+    // SAFETY: `buf` is a valid writable byte array whose length matches `buffersize`.
+    // `proc_pidpath` writes at most `buffersize` bytes and returns the byte count written
+    // (excluding the trailing NUL) or `<= 0` on error.
+    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr(), buf.len() as u32) };
+    if len > 0 {
+        let len = (len as usize).min(buf.len());
+        if let Ok(path_str) = std::str::from_utf8(&buf[..len]) {
+            if let Some(name) = extract_process_name(path_str) {
+                return Some(name);
+            }
+        }
+    }
+    // Fallback for processes where `proc_pidpath` fails (for example setuid tools like `sudo`).
+    process_name_via_ps(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn process_name_for_pid(pid: i32) -> Option<String> {
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        if let Some(name) = extract_process_name(&comm) {
+            return Some(name);
+        }
+    }
+    process_name_via_ps(pid)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn process_name_for_pid(pid: i32) -> Option<String> {
+    process_name_via_ps(pid)
 }
 
 #[cfg(test)]
@@ -367,5 +469,29 @@ mod tests {
         });
         assert_eq!(first_line, "hello saltty");
         assert!(!session.has_running_foreground_process());
+        assert_eq!(session.foreground_process_name(), None);
+    }
+
+    #[test]
+    fn extracts_process_name_from_paths_login_shells_and_edge_cases() {
+        assert_eq!(extract_process_name(""), None);
+        assert_eq!(extract_process_name("   \r\n"), None);
+        assert_eq!(extract_process_name("/bin/sleep\n"), Some("sleep".to_string()));
+        assert_eq!(extract_process_name("vim"), Some("vim".to_string()));
+        assert_eq!(extract_process_name("-zsh\r\n"), Some("zsh".to_string()));
+        assert_eq!(
+            extract_process_name("/usr/local/bin/测试进程"),
+            Some("测试进程".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_current_process_name_by_pid() {
+        let name = process_name_for_pid(std::process::id() as i32);
+        assert!(
+            name.as_deref().is_some_and(|n| !n.is_empty()),
+            "expected non-empty process name for current test binary, got {name:?}"
+        );
     }
 }

@@ -1,25 +1,65 @@
 //! Confirmation modal shown when closing a tab with an active foreground process.
 
 use std::rc::Rc;
+use std::time::Duration;
 
+use aimer::animation::curves;
 use aimer::decoration::{BorderSlice, BorderStyle, BoxBorder, BoxDecoration, Decoration};
-use aimer::input::button::Button;
+use aimer::input::button::{Button, ButtonVisualState};
+use aimer::modal::ModalAnimation;
 use aimer::style::*;
 use aimer::*;
 
 /// Modal dialog asking the user to confirm closing a terminal tab with a running process.
 #[derive(Clone, StatelessWidget)]
 pub struct CloseConfirmModal {
+    process_name: Option<String>,
     on_confirm: Rc<dyn Fn()>,
     on_cancel: Rc<dyn Fn()>,
 }
 
 impl CloseConfirmModal {
-    /// Creates a new close confirmation dialog with confirm and cancel callbacks.
-    pub fn new(on_confirm: impl Fn() + 'static, on_cancel: impl Fn() + 'static) -> Self {
+    const ENTER_DURATION: Duration = Duration::from_millis(180);
+    const EXIT_DURATION: Duration = Duration::from_millis(140);
+    const CONTENT_SCALE_FROM: f32 = 0.94;
+    const BODY_BOLD_COLOR: Color = Color::Rgba(238, 240, 246, 255);
+
+    /// Creates a new close confirmation dialog with optional foreground process name
+    /// and confirm/cancel callbacks.
+    pub fn new(
+        process_name: Option<String>,
+        on_confirm: impl Fn() + 'static,
+        on_cancel: impl Fn() + 'static,
+    ) -> Self {
         Self {
+            process_name,
             on_confirm: Rc::new(on_confirm),
             on_cancel: Rc::new(on_cancel),
+        }
+    }
+
+    /// Returns the enter and exit transition used when presenting or dismissing this modal.
+    pub fn transition() -> ModalAnimation {
+        ModalAnimation::new()
+            .enter_duration(Self::ENTER_DURATION)
+            .exit_duration(Self::EXIT_DURATION)
+            .enter_curve(curves::EASE_OUT)
+            .exit_curve(curves::EASE_IN)
+            .content_scale_from(Self::CONTENT_SCALE_FROM)
+    }
+
+    /// Builds the confirmation body span with `process_name` emphasized in bold when available.
+    pub(crate) fn message_span(process_name: Option<&str>) -> TextSpan {
+        match process_name.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => TextSpan::root([
+                TextSpan::new(name).style(
+                    SpanStyle::new()
+                        .font_weight(FontWeight::Bold)
+                        .color(Self::BODY_BOLD_COLOR),
+                ),
+                TextSpan::new(" will be terminated."),
+            ]),
+            None => TextSpan::root([TextSpan::new("The process will be terminated.")]),
         }
     }
 
@@ -31,17 +71,17 @@ impl CloseConfirmModal {
         let cancel_btn = Rc::clone(&self.on_cancel);
 
         let card = Container::new()
-            .width(400)
-            .height(148)
-            .padding(LayoutSpacing::all(Spacing::Px(20)))
+            .width(300)
+            .height(168)
+            .padding(LayoutSpacing::all(18).top(4))
             .decoration(
                 BoxDecoration::new()
                     .background_color(Color::Rgba(36, 40, 48, 255))
-                    .border_radius(BorderRadius::all(12.px()))
+                    .border_radius(BorderRadius::all(26.px()))
                     .border(BoxBorder::all(
                         BorderSlice::new()
                             .stroke(1.px())
-                            .color(Color::Rgba(68, 74, 88, 255))
+                            .color(Color::Rgba(94, 1, 61, 255))
                             .style(BorderStyle::Solid),
                     )),
             )
@@ -49,44 +89,48 @@ impl CloseConfirmModal {
                 Column::new()
                     .horizontal_alignment(BoxAlignment::Start)
                     .children([
-                        Text::new("Close this tab?")
+                        SizedBox::new().height(12).boxed(),
+                        Text::new("Do you want to terminate the process in this tab ?")
                             .text_style(
                                 TextStyle::new()
                                     .font_family(font)
-                                    .font_size(15)
+                                    .font_size(17)
                                     .font_weight(FontWeight::Bold)
-                                    .color(Color::Rgba(238, 240, 246, 255)),
+                                    .color(Color::Rgba(238, 240, 246, 255))
+                                    .text_overflow(TextOverflow::Wrap),
                             )
                             .boxed(),
-                        SizedBox::new().height(8).boxed(),
-                        Text::new("A process is still running in this terminal.")
+                        SizedBox::new().height(16).boxed(),
+                        RichText::new(Self::message_span(self.process_name.as_deref()))
                             .text_style(
                                 TextStyle::new()
                                     .font_family(font)
                                     .font_size(13)
-                                    .color(Color::Rgba(166, 173, 190, 255)),
+                                    .color(Color::Rgba(166, 173, 190, 255))
+                                    .text_overflow(TextOverflow::Wrap),
                             )
+                            .wrapped()
                             .boxed(),
-                        SizedBox::new().height(20).boxed(),
+                        Expanded::new().box_child(ZeroSizedBox),
                         Row::new()
-                            .horizontal_alignment(BoxAlignment::End)
+                            .horizontal_alignment(BoxAlignment::Center)
                             .vertical_alignment(BoxAlignment::Center)
                             .children([
-                                action_button(
-                                    "Cancel (Esc)",
+                                Expanded::new().box_child(action_button(
+                                    "Cancel",
                                     font,
                                     Color::Rgba(52, 57, 68, 255),
                                     Color::Rgba(220, 224, 234, 255),
                                     move || cancel_btn(),
-                                ),
+                                )),
                                 SizedBox::new().width(10).boxed(),
-                                action_button(
-                                    "Close Tab (Enter)",
+                                Expanded::new().box_child(action_button(
+                                    "Close Tab",
                                     font,
                                     Color::Rgba(244, 114, 182, 255),
                                     Color::Rgba(24, 24, 30, 255),
                                     move || confirm_btn(),
-                                ),
+                                )),
                             ])
                             .boxed(),
                     ]),
@@ -101,26 +145,76 @@ impl CloseConfirmModal {
 }
 
 fn action_button(
-    label: &str,
+    label: &'static str,
     font: FontFamily,
     bg: Color,
     fg: Color,
     on_press: impl Fn() + 'static,
 ) -> AnyWidget {
     Button::new()
+        .no_decor()
         .on_press(on_press)
-        .decoration([BorderRadius::all(8.px()).notype(), bg.notype()])
-        .box_child(
+        .build(move |state| {
             Container::new()
-                .padding(LayoutSpacing::new().left(14).right(14).top(8).bottom(8))
+                .decoration([
+                    BorderRadius::all(20.px()).notype(),
+                    create_background(&state, bg, fg).notype(),
+                ])
+                .padding(LayoutSpacing::new().left(14).right(14).top(10).bottom(10))
                 .child(
-                    Text::new(label.to_string()).text_style(
-                        TextStyle::new()
-                            .font_family(font)
-                            .font_size(12)
-                            .font_weight(FontWeight::Bold)
-                            .color(fg),
-                    ),
-                ),
-        )
+                    Text::new(label)
+                        .text_align(TextAlign::MidCenter)
+                        .text_style(
+                            TextStyle::new()
+                                .font_family(font)
+                                .font_size(13)
+                                .font_weight(FontWeight::Bold)
+                                .color(fg),
+                        ),
+                )
+        })
+        .notype()
+}
+
+fn create_background(state: &ButtonVisualState, bg: Color, fg: Color) -> Color {
+    if state.is_hovered {
+        bg.blend(fg, 0.2)
+    } else if state.is_pressed {
+        bg.blend(fg, 0.6)
+    } else {
+        bg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_span_bolds_process_name_when_present() {
+        let base = TextStyle::new().font_size(13);
+        let spans = CloseConfirmModal::message_span(Some("cargo")).flatten(&base);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].text.as_ref(), "cargo");
+        assert_eq!(spans[0].style.font_weight, FontWeight::Bold);
+        assert_eq!(spans[1].text.as_ref(), " will be terminated.");
+        assert_ne!(spans[1].style.font_weight, FontWeight::Bold);
+    }
+
+    #[test]
+    fn message_span_falls_back_when_process_name_missing_or_blank() {
+        let base = TextStyle::new().font_size(13);
+        for missing in [None, Some(""), Some("   ")] {
+            let spans = CloseConfirmModal::message_span(missing).flatten(&base);
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].text.as_ref(), "The process will be terminated.");
+            assert_ne!(spans[0].style.font_weight, FontWeight::Bold);
+        }
+    }
+
+    #[test]
+    fn transition_configures_enter_and_exit_scale_animation() {
+        let anim = CloseConfirmModal::transition();
+        assert!(anim.content_scale() < 1.0 && anim.content_scale() > 0.0);
+    }
 }

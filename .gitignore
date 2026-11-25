@@ -27,3 +27,5 @@ builds/windows/bundle
 builds/dist
 
 # add another ignore here -_-
+# I hate the .DS_Store!!!!!!!!!!!!!11
+**/.DS_Store

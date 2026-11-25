@@ -2,6 +2,7 @@
 //! drag-to-reposition, macOS menu bar integration, multi-window support, and close confirmation.
 
 use std::cell::{Cell as StdCell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,7 +14,7 @@ use aimer::style::*;
 use aimer::*;
 
 use crate::pty::{PtyConfig, TerminalSession};
-use crate::terminal::SearchMatch;
+use crate::terminal::{SearchMatch, format_dropped_paths};
 
 use super::close_confirm_modal::CloseConfirmModal;
 use super::palette::TerminalTheme;
@@ -195,6 +196,13 @@ impl SalttyShell {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCloseTab {
+    request_id: u64,
+    tab_id: u64,
+    process_name: Option<String>,
+}
+
 struct SalttyShellState {
     default_rows: usize,
     default_cols: usize,
@@ -203,7 +211,8 @@ struct SalttyShellState {
     tabs: Vec<TabEntry>,
     active_index: usize,
     next_id: u64,
-    pending_close_tab: Option<u64>,
+    next_close_request_id: u64,
+    pending_close_tab: Option<PendingCloseTab>,
     active_modal: RefCell<Option<(u64, ModalHandle)>>,
     search_open: bool,
     search_query: String,
@@ -440,6 +449,7 @@ impl State<SalttyShell> for SalttyShellState {
             tabs: Vec::new(),
             active_index: 0,
             next_id: 1,
+            next_close_request_id: 1,
             pending_close_tab: None,
             active_modal: RefCell::new(None),
             search_open: false,
@@ -481,14 +491,15 @@ impl State<SalttyShell> for SalttyShellState {
         );
 
         // Synchronize the confirmation modal overlay with `pending_close_tab`.
-        if let Some(tab_id) = this.pending_close_tab {
-            let already_open = this
+        if let Some(pending) = this.pending_close_tab.clone() {
+            let already_presented = this
                 .active_modal
                 .borrow()
                 .as_ref()
-                .is_some_and(|(id, handle)| *id == tab_id && handle.is_showing());
-            if !already_open {
+                .is_some_and(|(req_id, _)| *req_id == pending.request_id);
+            if !already_presented {
                 this.dismiss_modal();
+                let tab_id = pending.tab_id;
                 let scope = ModalScope::capture(ctx);
                 let on_confirm = move || {
                     this.set_state(move |state| {
@@ -507,10 +518,15 @@ impl State<SalttyShell> for SalttyShellState {
                     .alignment(Alignment::MidCenter)
                     .barrier_dismissible(true)
                     .escape_dismissible(true)
+                    .animation(CloseConfirmModal::transition())
                     .scope(scope)
-                    .child(CloseConfirmModal::new(on_confirm, on_cancel))
+                    .child(CloseConfirmModal::new(
+                        pending.process_name,
+                        on_confirm,
+                        on_cancel,
+                    ))
                     .show();
-                *this.active_modal.borrow_mut() = Some((tab_id, handle));
+                *this.active_modal.borrow_mut() = Some((pending.request_id, handle));
             }
         } else {
             this.dismiss_modal();
@@ -562,6 +578,8 @@ impl State<SalttyShell> for SalttyShellState {
 
         let body: AnyWidget = if let Some(tab) = active_tab {
             let tab_id = tab.id;
+            let drop_session = Arc::clone(&tab.session);
+            let term_session = Arc::clone(&tab.session);
             let search_matches = if this.search_open {
                 Arc::clone(&this.search_matches)
             } else {
@@ -572,34 +590,51 @@ impl State<SalttyShell> for SalttyShellState {
             } else {
                 None
             };
-            let terminal = TerminalView::new(Arc::clone(&tab.session))
-                .with_key(Key::from(tab.id))
-                .theme(theme)
-                .font_size(this.font_size)
-                .handle_zoom_locally(false)
-                .auto_focus(!this.search_open)
-                .padding_top(6.0)
-                .show_title_in_inset(false)
-                .search_highlights(search_matches, active_match)
-                .on_focus(move || {
-                    bind_active_window_handler(this);
-                    sync_menu_tabs_if_changed(&this.tabs);
+            let font_size = this.font_size;
+            let search_open = this.search_open;
+
+            let terminal = DropZone::new()
+                .on_drop(move |paths: Vec<PathBuf>| {
+                    let text = format_dropped_paths(&paths);
+                    if !text.is_empty() {
+                        drop_session.with_terminal_mut(|t| t.reset_viewport());
+                        let _ = drop_session.send_paste(&text);
+                        drop_session.mark_dirty();
+                    }
                 })
-                .on_exit(move || {
-                    this.set_state(move |state| {
-                        if state.begin_close_tab(tab_id) {
-                            state.close_this_window();
-                        }
-                    });
-                })
-                .on_title_change(move |new_title| {
-                    this.set_state(move |state| {
-                        if let Some(entry) = state.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            if entry.title != new_title {
-                                entry.title = new_title;
-                            }
-                        }
-                    });
+                .child(move |drag_state: DragTargetState| {
+                    TerminalView::new(Arc::clone(&term_session))
+                        .with_key(Key::from(tab_id))
+                        .theme(theme.clone())
+                        .font_size(font_size)
+                        .handle_zoom_locally(false)
+                        .auto_focus(!search_open)
+                        .drop_hovered(drag_state.is_hovered)
+                        .padding_top(6.0)
+                        .show_title_in_inset(false)
+                        .search_highlights(Arc::clone(&search_matches), active_match)
+                        .on_focus(move || {
+                            bind_active_window_handler(this);
+                            sync_menu_tabs_if_changed(&this.tabs);
+                        })
+                        .on_exit(move || {
+                            this.set_state(move |state| {
+                                if state.begin_close_tab(tab_id) {
+                                    state.close_this_window();
+                                }
+                            });
+                        })
+                        .on_title_change(move |new_title| {
+                            this.set_state(move |state| {
+                                if let Some(entry) =
+                                    state.tabs.iter_mut().find(|t| t.id == tab_id)
+                                {
+                                    if entry.title != new_title {
+                                        entry.title = new_title;
+                                    }
+                                }
+                            });
+                        })
                 })
                 .boxed();
 
@@ -771,7 +806,14 @@ fn handle_shell_command(this: StateView<SalttyShellState>, cmd: ShellCommand) {
                 };
                 let tab_id = tab.id;
                 if tab.session.has_running_foreground_process() {
-                    state.pending_close_tab = Some(tab_id);
+                    let process_name = tab.session.foreground_process_name();
+                    let request_id = state.next_close_request_id;
+                    state.next_close_request_id += 1;
+                    state.pending_close_tab = Some(PendingCloseTab {
+                        request_id,
+                        tab_id,
+                        process_name,
+                    });
                 } else if state.begin_close_tab(tab_id) {
                     state.close_this_window();
                 }
@@ -919,5 +961,53 @@ mod tests {
         assert!(state.detach_active_tab().is_some());
         assert_eq!(state.tabs.len(), 1);
         assert!(state.detach_active_tab().is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn dropping_file_on_terminal_drop_zone_delivers_path_without_resizing() {
+        use aimer::quiver::winit::dpi::PhysicalPosition;
+        use aimer::quiver::winit::event::{DeviceId, WindowEvent};
+
+        let mut cfg = PtyConfig::new(10, 40);
+        cfg.program = Some("/bin/sh".to_string());
+        cfg.args = vec!["-c".to_string(), "true".to_string()];
+        let session = Arc::new(TerminalSession::spawn(cfg, None).expect("spawn /bin/sh"));
+
+        let dropped: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+        let dropped_cb = Rc::clone(&dropped);
+        let view_session = Arc::clone(&session);
+
+        let page = DropZone::new()
+            .on_drop(move |paths: Vec<PathBuf>| {
+                dropped_cb.borrow_mut().extend(paths);
+            })
+            .child(move |drag_state: DragTargetState| {
+                TerminalView::new(Arc::clone(&view_session)).drop_hovered(drag_state.is_hovered)
+            });
+
+        let mut app = AimerApp::start_headless(page);
+        app.render_frame();
+        let initial_size = session.with_terminal(|t| (t.rows(), t.cols()));
+
+        app.send_window_event(WindowEvent::Focused(false));
+        app.send_window_event(WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(200.0, 200.0),
+        });
+        app.send_window_event(WindowEvent::HoveredFile(PathBuf::from("/tmp/hello world.txt")));
+        app.render_frame();
+        assert_eq!(
+            session.with_terminal(|t| (t.rows(), t.cols())),
+            initial_size,
+            "hovering a file must not resize the terminal grid"
+        );
+
+        // macOS often sends `Focused(true)` immediately after `DroppedFile` before the next frame.
+        app.send_window_event(WindowEvent::DroppedFile(PathBuf::from("/tmp/hello world.txt")));
+        app.send_window_event(WindowEvent::Focused(true));
+        app.render_frame();
+
+        assert_eq!(*dropped.borrow(), vec![PathBuf::from("/tmp/hello world.txt")]);
     }
 }

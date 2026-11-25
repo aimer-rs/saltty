@@ -31,6 +31,7 @@ pub(crate) struct TerminalState {
     pub(crate) active_hyperlink: Option<String>,
     pub(crate) active_hyperlink_id: u32,
     pub(crate) hyperlinks: Vec<String>,
+    pub(crate) kitty_keyboard_stack: Vec<u8>,
     pub(crate) replies: Vec<u8>,
     pub(crate) events: Vec<TerminalEvent>,
 }
@@ -47,6 +48,7 @@ impl TerminalState {
             active_hyperlink: None,
             active_hyperlink_id: 0,
             hyperlinks: Vec::new(),
+            kitty_keyboard_stack: Vec::new(),
             replies: Vec::new(),
             events: Vec::new(),
         }
@@ -90,6 +92,7 @@ impl TerminalState {
         self.alt.reset();
         self.modes = TermModes::default();
         self.style = CellStyle::DEFAULT;
+        self.kitty_keyboard_stack.clear();
     }
 
     fn enter_alt_screen(&mut self, save_cursor: bool, clear: bool) {
@@ -506,6 +509,29 @@ impl vte::Perform for TerminalState {
                     self.style = style;
                     self.modes.origin_mode = origin;
                 }
+            }
+            (Some(b'?'), 'u') => {
+                // Kitty keyboard protocol query: reply with current flags.
+                let flags = self.modes.kitty_keyboard_flags;
+                let _ = write!(self.replies, "\x1b[?{flags}u");
+            }
+            (Some(b'>'), 'u') => {
+                // Kitty keyboard protocol push flags.
+                let flags = param_raw(params, 0, 0) as u8;
+                if self.kitty_keyboard_stack.len() < 16 {
+                    self.kitty_keyboard_stack.push(flags);
+                } else if let Some(last) = self.kitty_keyboard_stack.last_mut() {
+                    *last = flags;
+                }
+                self.modes.kitty_keyboard_flags = flags;
+            }
+            (Some(b'<'), 'u') => {
+                // Kitty keyboard protocol pop entries.
+                let count = param_or(params, 0, 1);
+                let new_len = self.kitty_keyboard_stack.len().saturating_sub(count);
+                self.kitty_keyboard_stack.truncate(new_len);
+                self.modes.kitty_keyboard_flags =
+                    self.kitty_keyboard_stack.last().copied().unwrap_or(0);
             }
             (None, 'm') => self.handle_sgr(params),
             (None, 'h') => {

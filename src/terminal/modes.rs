@@ -65,6 +65,8 @@ pub struct TermModes {
     pub mouse_mode: MouseMode,
     /// Mouse coordinate wire encoding.
     pub mouse_encoding: MouseEncoding,
+    /// Active Kitty keyboard protocol flags (`CSI > Ps u` / `CSI ? u`).
+    pub kitty_keyboard_flags: u8,
 }
 
 impl Default for TermModes {
@@ -84,6 +86,7 @@ impl Default for TermModes {
             alt_screen: false,
             mouse_mode: MouseMode::None,
             mouse_encoding: MouseEncoding::Default,
+            kitty_keyboard_flags: 0,
         }
     }
 }

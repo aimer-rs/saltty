@@ -31,7 +31,7 @@ fn main() {
                 .title_hidden(true)
                 .fullsize_content_view(true)
                 .traffic_light_position(14.0, 14.0)
-                .titlebar_drag_height(40.0)
+                .titlebar_drag_height(120.0)
                 .has_shadow(true)
                 .accepts_first_mouse(true)
                 .install();

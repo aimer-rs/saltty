@@ -13,7 +13,10 @@ pub mod selection;
 
 pub use cell::{Cell, CellFlags, CellStyle, TermColor};
 pub use grid::{Cursor, Grid, Row};
-pub use input::{encode_key, encode_mouse, encode_paste, Modifiers, MouseAction, MouseButton, TermKey};
+pub use input::{
+    encode_key, encode_mouse, encode_paste, format_dropped_paths, Modifiers, MouseAction,
+    MouseButton, TermKey,
+};
 pub use modes::{CursorShape, MouseEncoding, MouseMode, TermModes};
 pub use parser::TerminalEvent;
 pub use search::{SearchMatch, url_at_col};
@@ -405,6 +408,21 @@ mod tests {
 
         term.feed(b"\x1b]8;;\x1b\\");
         assert_eq!(term.active_hyperlink(), None);
+    }
+
+    #[test]
+    fn kitty_keyboard_protocol_query_push_and_pop() {
+        let mut term = Terminal::new(2, 10);
+        term.feed(b"\x1b[?u");
+        assert_eq!(term.take_replies(), b"\x1b[?0u");
+
+        term.feed(b"\x1b[>1u\x1b[?u");
+        assert_eq!(term.modes().kitty_keyboard_flags, 1);
+        assert_eq!(term.take_replies(), b"\x1b[?1u");
+
+        term.feed(b"\x1b[<1u\x1b[?u");
+        assert_eq!(term.modes().kitty_keyboard_flags, 0);
+        assert_eq!(term.take_replies(), b"\x1b[?0u");
     }
 
     #[test]

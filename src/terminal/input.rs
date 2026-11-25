@@ -1,6 +1,7 @@
 //! Encodes keyboard, paste, and mouse events into VT/ANSI byte sequences.
 
 use std::io::Write;
+use std::path::Path;
 
 use super::modes::{MouseEncoding, MouseMode, TermModes};
 
@@ -90,10 +91,14 @@ pub fn encode_key(key: TermKey, mods: Modifiers, modes: &TermModes) -> Vec<u8> {
 
     match key {
         TermKey::Enter => {
-            if mods.alt {
+            if mods.shift || mods.ctrl || (modes.kitty_keyboard_flags != 0 && mods.any()) {
+                let _ = write!(out, "\x1b[13;{m}u");
+            } else if mods.alt {
                 out.push(0x1B);
+                out.push(b'\r');
+            } else {
+                out.push(b'\r');
             }
-            out.push(b'\r');
         }
         TermKey::Backspace => {
             if mods.alt {
@@ -143,6 +148,65 @@ pub fn encode_key(key: TermKey, mods: Modifiers, modes: &TermModes) -> Vec<u8> {
     }
 
     out
+}
+
+/// Formats dropped filesystem paths for pasting into a shell prompt.
+///
+/// Paths containing whitespace or shell metacharacters are quoted safely; multiple paths are
+/// space-separated with a trailing space so the user can immediately continue typing.
+pub fn format_dropped_paths<P: AsRef<Path>>(paths: &[P]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (idx, path) in paths.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let raw = path.as_ref().to_string_lossy();
+        push_shell_escaped_path(&mut out, &raw);
+    }
+    out.push(' ');
+    out
+}
+
+fn push_shell_escaped_path(out: &mut String, s: &str) {
+    if s.is_empty() {
+        out.push_str("''");
+        return;
+    }
+    let needs_quoting = s.bytes().any(|b| {
+        !(b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'@' | b'+' | b'=' | b'~'))
+    });
+    if !needs_quoting {
+        out.push_str(s);
+        return;
+    }
+    #[cfg(windows)]
+    {
+        out.push('"');
+        for ch in s.chars() {
+            if ch == '"' {
+                out.push_str("\\\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+    }
+    #[cfg(not(windows))]
+    {
+        out.push('\'');
+        for ch in s.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+    }
 }
 
 /// Encodes pasted text, wrapping with bracketed paste delimiters when enabled.
@@ -310,6 +374,32 @@ mod tests {
         assert_eq!(encode_key(TermKey::Char('C'), ctrl, &modes), b"\x03");
         assert_eq!(encode_key(TermKey::Char('x'), alt, &modes), b"\x1bx");
         assert_eq!(encode_key(TermKey::Char('中'), Modifiers::NONE, &modes), "中".as_bytes());
+    }
+
+    #[test]
+    fn encodes_shift_enter_as_csi_u_and_plain_enter_as_cr() {
+        let modes = TermModes::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(encode_key(TermKey::Enter, Modifiers::NONE, &modes), b"\r");
+        assert_eq!(encode_key(TermKey::Enter, shift, &modes), b"\x1b[13;2u");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn formats_dropped_paths_with_shell_escaping() {
+        assert_eq!(format_dropped_paths::<&str>(&[]), "");
+        assert_eq!(format_dropped_paths(&["/tmp/foo.rs"]), "/tmp/foo.rs ");
+        assert_eq!(
+            format_dropped_paths(&["/tmp/My File (1).png"]),
+            "'/tmp/My File (1).png' "
+        );
+        assert_eq!(
+            format_dropped_paths(&["/tmp/it's.txt", "/tmp/a.rs"]),
+            "'/tmp/it'\\''s.txt' /tmp/a.rs "
+        );
     }
 
     #[test]
