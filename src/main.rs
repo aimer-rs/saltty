@@ -20,6 +20,7 @@ const DEFAULT_WINDOW_WIDTH: u32 = 890;
 const DEFAULT_WINDOW_HEIGHT: u32 = 508;
 
 // Entry point for standalone Saltty.
+#[cfg(not(feature = "lib"))]
 #[aimer::main]
 fn main() {
     fonts::register();
