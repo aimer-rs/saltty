@@ -89,7 +89,7 @@ impl From<std::io::Error> for PtyError {
 pub type UpdateCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct PtyControl {
-    master: Box<dyn MasterPty + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
     writer: Box<dyn Write + Send>,
 }
 
@@ -168,7 +168,7 @@ impl TerminalSession {
 
         let terminal = Arc::new(Mutex::new(Terminal::new(rows, cols)));
         let control = Arc::new(Mutex::new(PtyControl {
-            master: pair.master,
+            master: Some(pair.master),
             writer,
         }));
         let running = Arc::new(AtomicBool::new(true));
@@ -282,14 +282,17 @@ impl TerminalSession {
             .lock()
             .expect("PTY control mutex poisoned on resize");
         self.generation.fetch_add(1, Ordering::Release);
-        ctrl.master
-            .resize(PtySize {
-                rows: rows.min(u16::MAX as usize) as u16,
-                cols: cols.min(u16::MAX as usize) as u16,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| PtyError::Resize(e.to_string()))
+        if let Some(master) = ctrl.master.as_ref() {
+            master
+                .resize(PtySize {
+                    rows: rows.min(u16::MAX as usize) as u16,
+                    cols: cols.min(u16::MAX as usize) as u16,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| PtyError::Resize(e.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Monotonically increasing counter bumped whenever terminal output or resize changes state.
@@ -351,7 +354,7 @@ impl TerminalSession {
         {
             let shell_pid = self.child_pid?;
             let ctrl = self.control.lock().ok()?;
-            match ctrl.master.process_group_leader() {
+            match ctrl.master.as_ref().and_then(|m| m.process_group_leader()) {
                 Some(fg_pgrp) if fg_pgrp > 0 && (fg_pgrp as u32) != shell_pid => Some(fg_pgrp),
                 _ => None,
             }
@@ -360,6 +363,38 @@ impl TerminalSession {
         {
             None
         }
+    }
+
+    /// Creates an in-memory session whose PTY writes are captured into the returned buffer.
+    #[cfg(test)]
+    pub(crate) fn for_test_capture(rows: usize, cols: usize) -> (Arc<Self>, Arc<Mutex<Vec<u8>>>) {
+        struct SharedBufWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("test capture buffer poisoned")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let session = Arc::new(Self {
+            terminal: Arc::new(Mutex::new(Terminal::new(rows.max(1), cols.max(1)))),
+            control: Arc::new(Mutex::new(PtyControl {
+                master: None,
+                writer: Box::new(SharedBufWriter(Arc::clone(&captured))),
+            })),
+            child_pid: None,
+            running: Arc::new(AtomicBool::new(true)),
+            generation: Arc::new(AtomicU64::new(0)),
+            _reader_thread: None,
+        });
+        (session, captured)
     }
 }
 

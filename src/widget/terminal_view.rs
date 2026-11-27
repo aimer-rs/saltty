@@ -20,8 +20,8 @@ use aimer::events::pointer::{PointerButton, note_scroll_used};
 use aimer::venus::{TaskId, Venus};
 use aimer::{
     AnyElement, BuildContext, Drawable, Element, EventElement, EventResult, EventTreeRole,
-    FocusNode, InteractionBounds, InteractionSource, Key, LayoutElement, Rebuildable, ResolvedSize,
-    Vec2d, VisitorElement, Widget,
+    FocusNode, InteractionBounds, InteractionSource, Key, LayoutElement, PointerKey, Rebuildable,
+    ResolvedSize, Vec2d, VisitorElement, Widget,
 };
 
 use crate::pty::TerminalSession;
@@ -45,6 +45,7 @@ pub struct TerminalView {
     show_title_in_inset: bool,
     handle_zoom_locally: bool,
     auto_focus: bool,
+    focus_node: Option<FocusNode>,
     drop_hovered: bool,
     on_title_change: Option<Rc<dyn Fn(String)>>,
     on_focus: Option<Rc<dyn Fn()>>,
@@ -67,6 +68,7 @@ impl TerminalView {
             show_title_in_inset: false,
             handle_zoom_locally: true,
             auto_focus: true,
+            focus_node: None,
             drop_hovered: false,
             on_title_change: None,
             on_focus: None,
@@ -80,6 +82,13 @@ impl TerminalView {
     /// Controls whether `TerminalView` requests keyboard focus when mounted (`true` by default).
     pub fn auto_focus(mut self, auto_focus: bool) -> Self {
         self.auto_focus = auto_focus;
+        self
+    }
+
+    /// Uses an externally managed `FocusNode` so host apps (like Refractor) can inspect or
+    /// coordinate keyboard focus with the embedded terminal.
+    pub fn focus_node(mut self, focus_node: FocusNode) -> Self {
+        self.focus_node = Some(focus_node);
         self
     }
 
@@ -222,6 +231,10 @@ struct TerminalViewElement {
     selection_ver: StdCell<u64>,
     dragging: StdCell<bool>,
     drag_moved: StdCell<bool>,
+    /// Mouse button currently held and forwarded to the PTY under terminal mouse tracking.
+    mouse_pressed_button: StdCell<Option<MouseButton>>,
+    /// Last `(vis_row, col)` reported to the PTY during drag/hover to deduplicate per-pixel moves.
+    last_mouse_motion_cell: StdCell<Option<(usize, usize)>>,
     last_click: RefCell<Option<ClickRecord>>,
     scroll_remainder_px: StdCell<f32>,
 }
@@ -242,7 +255,7 @@ impl TerminalViewElement {
 
     fn from_widget(widget: TerminalView) -> Self {
         let top_pad = widget.padding_top.unwrap_or(widget.padding);
-        let focus_node = FocusNode::new();
+        let focus_node = widget.focus_node.unwrap_or_else(FocusNode::new);
         // Keep Tab and Shift+Tab inside the terminal for shell completion and TUI navigation,
         // and grab focus immediately when mounted unless an overlay (like SearchBar) owns focus.
         focus_node.set_claims_tab(true);
@@ -287,6 +300,8 @@ impl TerminalViewElement {
             selection_ver: StdCell::new(0),
             dragging: StdCell::new(false),
             drag_moved: StdCell::new(false),
+            mouse_pressed_button: StdCell::new(None),
+            last_mouse_motion_cell: StdCell::new(None),
             last_click: RefCell::new(None),
             scroll_remainder_px: StdCell::new(0.0),
         }
@@ -832,6 +847,8 @@ impl EventElement for TerminalViewElement {
             ElementEvent::FocusLost => {
                 info!("Focus lost");
                 self.focused.set(false);
+                self.mouse_pressed_button.set(None);
+                self.last_mouse_motion_cell.set(None);
                 self.stop_blink_ticker();
                 EventResult::consumed().with_redraw()
             }
@@ -874,14 +891,18 @@ impl EventElement for TerminalViewElement {
                     if term.modes().mouse_mode != MouseMode::None && !mods.shift {
                         convert_pointer_button(info.button).and_then(|btn| {
                             encode_mouse(btn, MouseAction::Press, vis_row, col, mods, term.modes())
+                                .map(|bytes| (btn, bytes))
                         })
                     } else {
                         None
                     }
                 });
-                if let Some(bytes) = mouse_report {
+                if let Some((btn, bytes)) = mouse_report {
                     let _ = self.session.write_bytes(&bytes);
-                    return EventResult::consumed();
+                    self.mouse_pressed_button.set(Some(btn));
+                    self.last_mouse_motion_cell.set(Some((vis_row, col)));
+                    return EventResult::consumed()
+                        .with_pointer_capture(PointerKey::new(info.source, info.id));
                 }
 
                 if info.button != PointerButton::Primary {
@@ -941,31 +962,100 @@ impl EventElement for TerminalViewElement {
                 EventResult::consumed().with_redraw()
             }
             ElementEvent::PointerMove(info) => {
-                if !self.dragging.get() {
+                // Forward button drag (?1002 / ?1003) when a TUI mouse press is active.
+                if let Some(btn) = self.mouse_pressed_button.get() {
+                    if let Some((vis_row, col)) = self.point_to_cell(info.pos) {
+                        if self.last_mouse_motion_cell.get() != Some((vis_row, col)) {
+                            self.last_mouse_motion_cell.set(Some((vis_row, col)));
+                            let mods = convert_modifiers(AimerModifiers::current());
+                            let mouse_report = self.session.with_terminal(|term| {
+                                encode_mouse(
+                                    btn,
+                                    MouseAction::Drag,
+                                    vis_row,
+                                    col,
+                                    mods,
+                                    term.modes(),
+                                )
+                            });
+                            if let Some(bytes) = mouse_report {
+                                let _ = self.session.write_bytes(&bytes);
+                            }
+                        }
+                    }
+                    return EventResult::consumed();
+                }
+
+                if self.dragging.get() {
+                    let Some((vis_row, col)) = self.point_to_cell(info.pos) else {
+                        return EventResult::ignored();
+                    };
+                    let abs_row = self.session.with_terminal(|t| t.visible_to_abs_row(vis_row));
+                    let mut sel_ref = self.selection.borrow_mut();
+                    if let Some(sel) = sel_ref.as_mut() {
+                        let next_end = GridPos { abs_row, col };
+                        if sel.end != next_end {
+                            sel.end = next_end;
+                            self.drag_moved.set(true);
+                            self.bump_selection_ver();
+                            return EventResult::consumed().with_redraw();
+                        }
+                    }
+                    return EventResult::consumed();
+                }
+
+                // Forward no-button hover motion when AnyEvent (?1003) tracking is active.
+                if self.bounds.get_bounds().is_some()
+                    && !self.bounds.is_inside(info.pos.x, info.pos.y)
+                {
                     return EventResult::ignored();
                 }
+                if self.show_title_in_inset && info.pos.y < self.padding_top {
+                    return EventResult::ignored();
+                }
+
+                let mods = convert_modifiers(AimerModifiers::current());
+                if mods.shift {
+                    return EventResult::ignored();
+                }
+                let is_any_event = self
+                    .session
+                    .with_terminal(|term| term.modes().mouse_mode == MouseMode::AnyEvent);
+                if !is_any_event {
+                    return EventResult::ignored();
+                }
+
                 let Some((vis_row, col)) = self.point_to_cell(info.pos) else {
                     return EventResult::ignored();
                 };
-                let abs_row = self.session.with_terminal(|t| t.visible_to_abs_row(vis_row));
-                let mut sel_ref = self.selection.borrow_mut();
-                if let Some(sel) = sel_ref.as_mut() {
-                    let next_end = GridPos { abs_row, col };
-                    if sel.end != next_end {
-                        sel.end = next_end;
-                        self.drag_moved.set(true);
-                        self.bump_selection_ver();
-                        return EventResult::consumed().with_redraw();
-                    }
+                if self.last_mouse_motion_cell.get() == Some((vis_row, col)) {
+                    return EventResult::ignored();
                 }
-                EventResult::consumed()
+                self.last_mouse_motion_cell.set(Some((vis_row, col)));
+
+                let mouse_report = self.session.with_terminal(|term| {
+                    encode_mouse(
+                        MouseButton::None,
+                        MouseAction::Move,
+                        vis_row,
+                        col,
+                        mods,
+                        term.modes(),
+                    )
+                });
+                if let Some(bytes) = mouse_report {
+                    let _ = self.session.write_bytes(&bytes);
+                    return EventResult::consumed();
+                }
+                EventResult::ignored()
             }
             ElementEvent::PointerUp(info) => {
-                let mods = convert_modifiers(AimerModifiers::current());
-                if let Some((vis_row, col)) = self.point_to_cell(info.pos) {
-                    let mouse_report = self.session.with_terminal(|term| {
-                        if term.modes().mouse_mode != MouseMode::None && !mods.shift {
-                            convert_pointer_button(info.button).and_then(|btn| {
+                if let Some(btn) = self.mouse_pressed_button.take() {
+                    self.last_mouse_motion_cell.set(None);
+                    let mods = convert_modifiers(AimerModifiers::current());
+                    if let Some((vis_row, col)) = self.point_to_cell(info.pos) {
+                        let mouse_report = self.session.with_terminal(|term| {
+                            if term.modes().mouse_mode != MouseMode::None {
                                 encode_mouse(
                                     btn,
                                     MouseAction::Release,
@@ -974,14 +1064,16 @@ impl EventElement for TerminalViewElement {
                                     mods,
                                     term.modes(),
                                 )
-                            })
-                        } else {
-                            None
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(bytes) = mouse_report {
+                            let _ = self.session.write_bytes(&bytes);
                         }
-                    });
-                    if let Some(bytes) = mouse_report {
-                        let _ = self.session.write_bytes(&bytes);
                     }
+                    return EventResult::consumed()
+                        .with_pointer_release(PointerKey::new(info.source, info.id));
                 }
 
                 if self.dragging.replace(false) && !self.drag_moved.get() {
@@ -1239,6 +1331,10 @@ impl Rebuildable for TerminalViewElement {
             }
             *self.selection.borrow_mut() = *prev.selection.borrow();
             self.selection_ver.set(prev.selection_ver.get());
+            self.mouse_pressed_button
+                .set(prev.mouse_pressed_button.get());
+            self.last_mouse_motion_cell
+                .set(prev.last_mouse_motion_cell.get());
             self.scroll_remainder_px.set(prev.scroll_remainder_px.get());
             self.focused.set(prev.focused.get());
         }
@@ -1518,6 +1614,229 @@ mod tests {
         assert!(
             !elem.on_event(&titlebar_press).is_consumed(),
             "broadcast PointerDown in the titlebar must not be consumed by TerminalView"
+        );
+    }
+
+    #[test]
+    fn forwards_mouse_drag_and_deduplicates_cells_in_button_event_mode() {
+        use aimer::events::pointer::{PointerInfo, PointerSource};
+
+        let (session, captured) = TerminalSession::for_test_capture(10, 40);
+        session.with_terminal_mut(|t| t.feed(b"\x1b[?1002h\x1b[?1006h"));
+
+        let elem = TerminalViewElement::from_widget(TerminalView::new(session).padding(0.0));
+        elem.bounds.save(1.0, 0.0, 0.0, 400.0, 200.0);
+        elem.cell_metrics.set((10.0, 20.0, 15.0));
+
+        let take_bytes = || {
+            let mut guard = captured.lock().expect("capture lock");
+            std::mem::take(&mut *guard)
+        };
+
+        // Hover without a button pressed must NOT be reported in ?1002 (ButtonEvent) mode.
+        let hover_res = elem.on_event(&ElementEvent::PointerMove(PointerInfo {
+            pos: Vec2d { x: 15.0, y: 25.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(!hover_res.is_consumed());
+        assert_eq!(take_bytes(), b"");
+
+        // Press at cell (row=0, col=0).
+        let down_res = elem.on_event(&ElementEvent::PointerDown(PointerInfo {
+            pos: Vec2d { x: 5.0, y: 5.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(down_res.is_consumed());
+        assert_eq!(take_bytes(), b"\x1b[<0;1;1M");
+
+        // Move within the same cell (row=0, col=0) must be deduplicated.
+        let same_cell_res = elem.on_event(&ElementEvent::PointerMove(PointerInfo {
+            pos: Vec2d { x: 8.0, y: 12.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(same_cell_res.is_consumed());
+        assert_eq!(take_bytes(), b"");
+
+        // Drag into cell (row=1, col=2) -> SGR cb=32 (left+motion), col=3, row=2.
+        let drag_res = elem.on_event(&ElementEvent::PointerMove(PointerInfo {
+            pos: Vec2d { x: 25.0, y: 25.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(drag_res.is_consumed());
+        assert_eq!(take_bytes(), b"\x1b[<32;3;2M");
+
+        // Release at cell (row=1, col=2).
+        let up_res = elem.on_event(&ElementEvent::PointerUp(PointerInfo {
+            pos: Vec2d { x: 25.0, y: 25.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(up_res.is_consumed());
+        assert_eq!(take_bytes(), b"\x1b[<0;3;2m");
+
+        // Moving after release must NOT emit drag reports.
+        let after_res = elem.on_event(&ElementEvent::PointerMove(PointerInfo {
+            pos: Vec2d { x: 35.0, y: 45.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(!after_res.is_consumed());
+        assert_eq!(take_bytes(), b"");
+    }
+
+    #[test]
+    fn forwards_mouse_hover_and_drag_in_any_event_mode() {
+        use aimer::events::pointer::{PointerInfo, PointerSource};
+
+        let (session, captured) = TerminalSession::for_test_capture(10, 40);
+        session.with_terminal_mut(|t| t.feed(b"\x1b[?1003h\x1b[?1006h"));
+
+        let elem = TerminalViewElement::from_widget(TerminalView::new(session).padding(0.0));
+        elem.bounds.save(1.0, 0.0, 0.0, 400.0, 200.0);
+        elem.cell_metrics.set((10.0, 20.0, 15.0));
+
+        let take_bytes = || {
+            let mut guard = captured.lock().expect("capture lock");
+            std::mem::take(&mut *guard)
+        };
+
+        // Hover at cell (row=0, col=1) -> SGR cb=35 (no-button+motion), col=2, row=1.
+        let h1 = elem.on_event(&ElementEvent::PointerMove(PointerInfo {
+            pos: Vec2d { x: 15.0, y: 5.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(h1.is_consumed());
+        assert_eq!(take_bytes(), b"\x1b[<35;2;1M");
+
+        // Same cell hover is deduplicated.
+        let h2 = elem.on_event(&ElementEvent::PointerMove(PointerInfo {
+            pos: Vec2d { x: 18.0, y: 10.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(!h2.is_consumed());
+        assert_eq!(take_bytes(), b"");
+
+        // Move to cell (row=1, col=2).
+        let h3 = elem.on_event(&ElementEvent::PointerMove(PointerInfo {
+            pos: Vec2d { x: 25.0, y: 25.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(h3.is_consumed());
+        assert_eq!(take_bytes(), b"\x1b[<35;3;2M");
+
+        // Hover outside terminal bounds must be ignored.
+        let h_out = elem.on_event(&ElementEvent::PointerMove(PointerInfo {
+            pos: Vec2d { x: 450.0, y: 25.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Primary,
+        }));
+        assert!(!h_out.is_consumed());
+        assert_eq!(take_bytes(), b"");
+
+        // Right-button press + drag + release sends button 2 / 34 / 2m.
+        let r_down = elem.on_event(&ElementEvent::PointerDown(PointerInfo {
+            pos: Vec2d { x: 25.0, y: 25.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Secondary,
+        }));
+        assert!(r_down.is_consumed());
+        assert_eq!(take_bytes(), b"\x1b[<2;3;2M");
+
+        let r_drag = elem.on_event(&ElementEvent::PointerMove(PointerInfo {
+            pos: Vec2d { x: 35.0, y: 25.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Secondary,
+        }));
+        assert!(r_drag.is_consumed());
+        assert_eq!(take_bytes(), b"\x1b[<34;4;2M");
+
+        let r_up = elem.on_event(&ElementEvent::PointerUp(PointerInfo {
+            pos: Vec2d { x: 35.0, y: 25.0 },
+            source: PointerSource::Mouse,
+            id: 0,
+            button: PointerButton::Secondary,
+        }));
+        assert!(r_up.is_consumed());
+        assert_eq!(take_bytes(), b"\x1b[<2;4;2m");
+    }
+
+    #[test]
+    fn delivers_hover_and_drag_through_headless_aimer_app() {
+        use aimer::quiver::winit::dpi::PhysicalPosition;
+        use aimer::quiver::winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+
+        let (session, captured) = TerminalSession::for_test_capture(20, 60);
+        session.with_terminal_mut(|t| t.feed(b"\x1b[?1003h\x1b[?1006h"));
+
+        let mut app = AimerApp::start_headless(TerminalView::new(Arc::clone(&session)));
+        app.render_frame();
+
+        let take_str = || {
+            let mut guard = captured.lock().expect("capture lock");
+            String::from_utf8_lossy(&std::mem::take(&mut *guard)).into_owned()
+        };
+
+        // Hover over the terminal should emit ?1003 motion (cb=35).
+        app.send_window_event(WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(50.0, 50.0),
+        });
+        let hover_out = take_str();
+        assert!(
+            hover_out.starts_with("\x1b[<35;"),
+            "expected ?1003 hover sequence, got {hover_out:?}"
+        );
+
+        // Press, drag to a distant cell, then release.
+        app.send_window_event(WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        });
+        let press_out = take_str();
+        assert!(
+            press_out.starts_with("\x1b[<0;"),
+            "expected SGR left press sequence, got {press_out:?}"
+        );
+
+        app.send_window_event(WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(150.0, 120.0),
+        });
+        let drag_out = take_str();
+        assert!(
+            drag_out.starts_with("\x1b[<32;"),
+            "expected SGR left drag sequence, got {drag_out:?}"
+        );
+
+        app.send_window_event(WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: ElementState::Released,
+            button: MouseButton::Left,
+        });
+        let release_out = take_str();
+        assert!(
+            release_out.starts_with("\x1b[<0;") && release_out.ends_with('m'),
+            "expected SGR left release sequence, got {release_out:?}"
         );
     }
 }

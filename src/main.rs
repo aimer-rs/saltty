@@ -1,11 +1,18 @@
+//! Embeddable terminal emulator library built with the Aimer framework.
+
 pub mod fonts;
 pub mod pty;
 pub mod terminal;
 pub mod widget;
 
+
+
+
 use aimer::native::macos_windowing::MacosWindowing;
 use aimer::*;
-use widget::SalttyShell;
+
+use crate::widget::SalttyShell;
+
 
 const DEFAULT_ROWS: usize = 25;
 const DEFAULT_COLS: usize = 100;

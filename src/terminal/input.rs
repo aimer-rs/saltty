@@ -74,6 +74,8 @@ pub enum MouseButton {
     Right,
     WheelUp,
     WheelDown,
+    /// No button held (used for hover motion in `MouseMode::AnyEvent` / `?1003`).
+    None,
 }
 
 /// Mouse event phase.
@@ -81,7 +83,10 @@ pub enum MouseButton {
 pub enum MouseAction {
     Press,
     Release,
+    /// Pointer motion while a button is held (`?1002` / `?1003`).
     Drag,
+    /// Pointer motion with no button held (`?1003` only).
+    Move,
 }
 
 /// Encodes a key press into the byte sequence to send to the PTY.
@@ -244,24 +249,37 @@ pub fn encode_mouse(
             }
         }
         MouseMode::Normal => {
-            if action == MouseAction::Drag {
+            if matches!(action, MouseAction::Drag | MouseAction::Move) {
                 return None;
             }
         }
-        MouseMode::ButtonEvent | MouseMode::AnyEvent => {}
+        MouseMode::ButtonEvent => {
+            if action == MouseAction::Move {
+                return None;
+            }
+        }
+        MouseMode::AnyEvent => {}
     }
 
-    let mut cb: u8 = match button {
-        MouseButton::Left => 0,
-        MouseButton::Middle => 1,
-        MouseButton::Right => 2,
-        MouseButton::WheelUp => 64,
-        MouseButton::WheelDown => 65,
+    let mut cb: u8 = if action == MouseAction::Move {
+        // xterm encodes motion with no button held as button 3 + motion flag (32) = 35.
+        3 | 32
+    } else {
+        let base = match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            MouseButton::WheelUp => 64,
+            MouseButton::WheelDown => 65,
+            MouseButton::None => return None,
+        };
+        if action == MouseAction::Drag {
+            base | 32
+        } else {
+            base
+        }
     };
 
-    if action == MouseAction::Drag {
-        cb |= 32;
-    }
     if mods.shift {
         cb |= 4;
     }
@@ -450,6 +468,55 @@ mod tests {
         assert_eq!(
             encode_mouse(MouseButton::Left, MouseAction::Drag, 4, 9, Modifiers::NONE, &modes),
             None
+        );
+        assert_eq!(
+            encode_mouse(MouseButton::None, MouseAction::Move, 4, 9, Modifiers::NONE, &modes),
+            None
+        );
+
+        // ButtonEvent (?1002): reports drag while pressed, ignores no-button hover.
+        modes.mouse_mode = MouseMode::ButtonEvent;
+        assert_eq!(
+            encode_mouse(MouseButton::Left, MouseAction::Drag, 4, 9, Modifiers::NONE, &modes),
+            Some(b"\x1b[<32;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse(MouseButton::Middle, MouseAction::Drag, 4, 9, Modifiers::NONE, &modes),
+            Some(b"\x1b[<33;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse(MouseButton::Right, MouseAction::Drag, 4, 9, Modifiers::NONE, &modes),
+            Some(b"\x1b[<34;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse(MouseButton::None, MouseAction::Move, 4, 9, Modifiers::NONE, &modes),
+            None
+        );
+        assert_eq!(
+            encode_mouse(MouseButton::None, MouseAction::Press, 4, 9, Modifiers::NONE, &modes),
+            None
+        );
+
+        // AnyEvent (?1003): reports both drag and no-button hover (cb = 35 + modifiers).
+        modes.mouse_mode = MouseMode::AnyEvent;
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(
+            encode_mouse(MouseButton::None, MouseAction::Move, 4, 9, Modifiers::NONE, &modes),
+            Some(b"\x1b[<35;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse(MouseButton::None, MouseAction::Move, 4, 9, ctrl, &modes),
+            Some(b"\x1b[<51;10;5M".to_vec())
+        );
+
+        // Default encoding for hover motion uses button 3 + motion (35) + 32 = 67 ('C').
+        modes.mouse_encoding = MouseEncoding::Default;
+        assert_eq!(
+            encode_mouse(MouseButton::None, MouseAction::Move, 4, 9, Modifiers::NONE, &modes),
+            Some(vec![0x1B, b'[', b'M', 35 + 32, 10 + 32, 5 + 32])
         );
     }
 }
