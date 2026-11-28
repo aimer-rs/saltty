@@ -175,7 +175,7 @@ impl SalttyShell {
             default_cols: default_cols.max(1),
             initial_font_size: DEFAULT_FONT_SIZE,
             initial_tab: None,
-            window_id: Rc::new(StdCell::new(None)),
+            window_id: Rc::new(StdCell::new(Some(WindowId::MAIN))),
         }
     }
 
@@ -250,11 +250,7 @@ impl SalttyShellState {
     }
 
     fn close_this_window(&self) {
-        if let Some(win_id) = self.window_id.get() {
-            win_id.close();
-        } else {
-            std::process::exit(0);
-        }
+        self.window_id.get().unwrap_or(WindowId::MAIN).close();
     }
 
     /// Starts the X-axis collapse animation for `tab_id`, or returns `true` immediately
@@ -961,6 +957,16 @@ mod tests {
         assert!(state.detach_active_tab().is_some());
         assert_eq!(state.tabs.len(), 1);
         assert!(state.detach_active_tab().is_none());
+    }
+
+    #[test]
+    fn main_window_shell_targets_window_id_main_instead_of_exiting_process() {
+        let shell = SalttyShell::new(25, 100);
+        assert_eq!(
+            shell.window_id.get(),
+            Some(WindowId::MAIN),
+            "main window must close via WindowId::MAIN so secondary windows stay alive"
+        );
     }
 
     #[cfg(not(windows))]
