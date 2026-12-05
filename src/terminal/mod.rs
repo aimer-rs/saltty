@@ -211,6 +211,20 @@ impl Terminal {
         }
     }
 
+    /// Returns the row at absolute scrollback+screen index `abs_row` (`0` = oldest scrollback line).
+    pub fn row_at_abs(&self, abs_row: usize) -> Option<&Row> {
+        let grid = self.state.active_grid();
+        if self.state.modes.alt_screen {
+            return grid.lines.get(abs_row);
+        }
+        let sb_len = grid.scrollback.len();
+        if abs_row < sb_len {
+            grid.scrollback.get(abs_row)
+        } else {
+            grid.lines.get(abs_row - sb_len)
+        }
+    }
+
     /// Returns the `row`-th live screen row (`0..self.rows()`), ignoring `viewport_offset`.
     pub fn screen_row(&self, row: usize) -> Option<&Row> {
         self.state.active_grid().lines.get(row)
@@ -540,5 +554,24 @@ mod tests {
         let long = "x".repeat(500);
         term.feed(long.as_bytes());
         assert!(term.scrollback_len() > 0);
+    }
+
+    #[test]
+    fn row_at_abs_reads_scrollback_live_rows_and_alt_screen() {
+        let mut term = Terminal::with_scrollback(2, 6, 5);
+        term.feed(b"L0\r\nL1\r\nL2\r\nL3");
+        assert_eq!(term.scrollback_len(), 2);
+
+        let text = |row: &Row| row.cells().iter().map(|c| c.c).collect::<String>().trim_end().to_string();
+        assert_eq!(text(term.row_at_abs(0).expect("sb 0")), "L0");
+        assert_eq!(text(term.row_at_abs(1).expect("sb 1")), "L1");
+        assert_eq!(text(term.row_at_abs(2).expect("live 0")), "L2");
+        assert_eq!(text(term.row_at_abs(3).expect("live 1")), "L3");
+        assert!(term.row_at_abs(4).is_none());
+
+        // In alternate screen, row_at_abs reads only active alt-screen rows.
+        term.feed(b"\x1b[?1049hALT");
+        assert_eq!(text(term.row_at_abs(0).expect("alt 0")), "ALT");
+        assert!(term.row_at_abs(2).is_none());
     }
 }

@@ -22,7 +22,9 @@ use crate::terminal::{SearchMatch, TerminalNotification, format_dropped_paths};
 use super::close_confirm_modal::CloseConfirmModal;
 use super::notifications::{NotificationTarget, shared_notifier};
 use super::palette::TerminalTheme;
+use super::scroll::ScrollSettings;
 use super::search_bar::SearchBar;
+use super::settings_modal::SettingsModal;
 use super::tab_bar::{
     TabBar, TabBarItem, tab_bar_entrance_presentation, tab_pulse_presentation,
 };
@@ -41,6 +43,7 @@ enum ShellCommand {
     NewTab,
     DetachTabToWindow,
     CloseActiveTab,
+    OpenSettings,
     Find,
     ZoomIn,
     ZoomOut,
@@ -128,6 +131,10 @@ pub fn install_menu(tab_titles: &[&str]) {
                     })
                     .item("Move Tab to New Window", "CmdOrCtrl+Shift+N", || {
                         dispatch_shell_command(ShellCommand::DetachTabToWindow);
+                    })
+                    .separator()
+                    .item("Settings\u{2026}", "CmdOrCtrl+,", || {
+                        dispatch_shell_command(ShellCommand::OpenSettings);
                     })
                     .separator()
                     .item("Close Tab", close_tab, || {
@@ -436,6 +443,9 @@ struct SalttyShellState {
     next_close_request_id: u64,
     pending_close_tab: Option<PendingCloseTab>,
     active_modal: RefCell<Option<(u64, ModalHandle)>>,
+    settings_open: bool,
+    settings_modal: RefCell<Option<ModalHandle>>,
+    scroll_settings: ScrollSettings,
     search_open: bool,
     search_query: String,
     search_matches: Arc<Vec<SearchMatch>>,
@@ -500,6 +510,26 @@ impl SalttyShellState {
     fn dismiss_modal(&self) {
         if let Some((_, handle)) = self.active_modal.borrow_mut().take() {
             handle.dismiss();
+        }
+    }
+
+    fn dismiss_settings_modal(&self) {
+        if let Some(handle) = self.settings_modal.borrow_mut().take() {
+            handle.dismiss();
+        }
+    }
+
+    fn toggle_settings(&mut self) {
+        if self.settings_open {
+            let was_visible = self
+                .settings_modal
+                .borrow_mut()
+                .take()
+                .is_some_and(|handle| handle.dismiss());
+            // If the user already closed the modal via barrier click, re-open it immediately.
+            self.settings_open = !was_visible;
+        } else {
+            self.settings_open = true;
         }
     }
 
@@ -728,6 +758,9 @@ impl State<SalttyShell> for SalttyShellState {
             next_close_request_id: 1,
             pending_close_tab: None,
             active_modal: RefCell::new(None),
+            settings_open: false,
+            settings_modal: RefCell::new(None),
+            scroll_settings: ScrollSettings::default(),
             search_open: false,
             search_query: String::new(),
             search_matches: Arc::new(Vec::new()),
@@ -809,6 +842,37 @@ impl State<SalttyShell> for SalttyShellState {
             this.dismiss_modal();
         }
 
+        // Synchronize the settings modal overlay with `settings_open`.
+        if this.settings_open && this.pending_close_tab.is_none() {
+            let already_presented = this.settings_modal.borrow().is_some();
+            if !already_presented {
+                let scope = ModalScope::capture(ctx);
+                let initial = this.scroll_settings;
+                let on_change = move |next: ScrollSettings| {
+                    this.set_state(move |state| {
+                        state.scroll_settings = next;
+                    });
+                };
+                let on_close = move || {
+                    this.set_state(|state| {
+                        state.dismiss_settings_modal();
+                        state.settings_open = false;
+                    });
+                };
+                let handle = Modal::new()
+                    .alignment(Alignment::MidCenter)
+                    .barrier_dismissible(true)
+                    .escape_dismissible(true)
+                    .animation(SettingsModal::transition())
+                    .scope(scope)
+                    .child(SettingsModal::new(initial, on_change, on_close))
+                    .show();
+                *this.settings_modal.borrow_mut() = Some(handle);
+            }
+        } else {
+            this.dismiss_settings_modal();
+        }
+
         let active_tab = this.tabs.get(this.active_index);
         let tab_items: Vec<TabBarItem> = this
             .tabs
@@ -887,7 +951,9 @@ impl State<SalttyShell> for SalttyShellState {
                 None
             };
             let font_size = this.font_size;
+            let scroll_settings = this.scroll_settings;
             let search_open = this.search_open;
+            let settings_open = this.settings_open;
 
             let terminal = DropZone::new()
                 .on_drop(move |paths: Vec<PathBuf>| {
@@ -903,8 +969,9 @@ impl State<SalttyShell> for SalttyShellState {
                         .with_key(Key::from(tab_id))
                         .theme(theme.clone())
                         .font_size(font_size)
+                        .scroll_settings(scroll_settings)
                         .handle_zoom_locally(false)
-                        .auto_focus(!search_open)
+                        .auto_focus(!search_open && !settings_open)
                         .drop_hovered(drag_state.is_hovered)
                         .padding_top(6.0)
                         .show_title_in_inset(false)
@@ -997,6 +1064,9 @@ impl State<SalttyShell> for SalttyShellState {
             })
             .bind_str("CmdOrCtrl+F", move || {
                 handle_shell_command(this, ShellCommand::Find);
+            })
+            .bind_str("CmdOrCtrl+,", move || {
+                handle_shell_command(this, ShellCommand::OpenSettings);
             })
             .bind_str("CmdOrCtrl+=", move || {
                 handle_shell_command(this, ShellCommand::ZoomIn);
@@ -1104,6 +1174,11 @@ fn handle_shell_command(this: StateView<SalttyShellState>, cmd: ShellCommand) {
                 } else if state.begin_close_tab(tab_id) {
                     state.close_this_window();
                 }
+            });
+        }
+        ShellCommand::OpenSettings => {
+            this.set_state(|state| {
+                state.toggle_settings();
             });
         }
         ShellCommand::Find => {
@@ -1407,5 +1482,21 @@ mod tests {
         app.render_frame();
 
         assert_eq!(*dropped.borrow(), vec![PathBuf::from("/tmp/hello world.txt")]);
+    }
+
+    #[test]
+    fn open_settings_command_toggles_settings_modal_in_headless_app() {
+        let (session, _) = TerminalSession::for_test_capture(24, 80);
+        let mut shell = SalttyShell::new(24, 80);
+        shell.initial_tab = Some((session, "~".to_string()));
+
+        let mut app = AimerApp::start_headless(shell);
+        app.render_frame();
+
+        // First CmdOrCtrl+, opens the settings modal; second dismisses it cleanly.
+        dispatch_shell_command(ShellCommand::OpenSettings);
+        app.render_frame();
+        dispatch_shell_command(ShellCommand::OpenSettings);
+        app.render_frame();
     }
 }

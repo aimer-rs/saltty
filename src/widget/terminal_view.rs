@@ -32,6 +32,10 @@ use crate::terminal::{
 };
 
 use super::palette::TerminalTheme;
+use super::scroll::{
+    ScrollMode, ScrollSettings, ScrollSnap, SnapStep, accumulate_scroll_lines, apply_smooth_scroll,
+    scrollbar_thumb_y,
+};
 
 /// Embeddable terminal widget for standalone Saltty and Refractor.
 #[derive(Clone)]
@@ -44,6 +48,7 @@ pub struct TerminalView {
     padding_top: Option<f32>,
     show_title_in_inset: bool,
     handle_zoom_locally: bool,
+    scroll_settings: ScrollSettings,
     auto_focus: bool,
     focus_node: Option<FocusNode>,
     drop_hovered: bool,
@@ -67,6 +72,7 @@ impl TerminalView {
             padding_top: None,
             show_title_in_inset: false,
             handle_zoom_locally: true,
+            scroll_settings: ScrollSettings::default(),
             auto_focus: true,
             focus_node: None,
             drop_hovered: false,
@@ -125,6 +131,12 @@ impl TerminalView {
     /// or lets an enclosing shell manage zoom across tabs (`false`).
     pub fn handle_zoom_locally(mut self, local: bool) -> Self {
         self.handle_zoom_locally = local;
+        self
+    }
+
+    /// Configures scroll behavior (pixel-smooth vs line-stepped and speed multiplier).
+    pub fn scroll_settings(mut self, settings: ScrollSettings) -> Self {
+        self.scroll_settings = settings;
         self
     }
 
@@ -203,6 +215,7 @@ struct TerminalViewElement {
     padding_top: f32,
     show_title_in_inset: bool,
     handle_zoom_locally: bool,
+    scroll_settings: ScrollSettings,
     drop_hovered: bool,
     last_painted_drop_hovered: StdCell<bool>,
     on_title_change: Option<Rc<dyn Fn(String)>>,
@@ -237,6 +250,9 @@ struct TerminalViewElement {
     last_mouse_motion_cell: StdCell<Option<(usize, usize)>>,
     last_click: RefCell<Option<ClickRecord>>,
     scroll_remainder_px: StdCell<f32>,
+    scroll_sub_px: StdCell<f32>,
+    last_painted_scroll_sub_px: StdCell<f32>,
+    scroll_snap: StdCell<ScrollSnap>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +289,7 @@ impl TerminalViewElement {
             padding_top: top_pad,
             show_title_in_inset: widget.show_title_in_inset,
             handle_zoom_locally: widget.handle_zoom_locally,
+            scroll_settings: widget.scroll_settings,
             drop_hovered: widget.drop_hovered,
             last_painted_drop_hovered: StdCell::new(false),
             on_title_change: widget.on_title_change,
@@ -304,6 +321,9 @@ impl TerminalViewElement {
             last_mouse_motion_cell: StdCell::new(None),
             last_click: RefCell::new(None),
             scroll_remainder_px: StdCell::new(0.0),
+            scroll_sub_px: StdCell::new(0.0),
+            last_painted_scroll_sub_px: StdCell::new(0.0),
+            scroll_snap: StdCell::new(ScrollSnap::new()),
         }
     }
 
@@ -319,6 +339,8 @@ impl TerminalViewElement {
         }
         self.font_size.set(next);
         self.cell_metrics.set((0.0, 0.0, 0.0));
+        self.scroll_sub_px.set(0.0);
+        self.scroll_snap.set(ScrollSnap::new());
         self.font_ver.set(self.font_ver.get().wrapping_add(1));
         true
     }
@@ -388,6 +410,53 @@ impl TerminalViewElement {
         }
     }
 
+    fn reset_viewport(&self) {
+        self.scroll_sub_px.set(0.0);
+        self.scroll_remainder_px.set(0.0);
+        self.scroll_snap.set(ScrollSnap::new());
+        self.session.with_terminal_mut(|t| t.reset_viewport());
+    }
+
+    fn tick_scroll_snap(&self, cell_h: f32) {
+        if self.scroll_settings.mode != ScrollMode::Smooth {
+            self.scroll_snap.set(ScrollSnap::new());
+            return;
+        }
+        let mut snap = self.scroll_snap.get();
+        let cur_sub = self.scroll_sub_px.get();
+        let step = self.session.with_terminal_mut(|term| {
+            let sb_len = term.scrollback_len();
+            let cur_vp = term.viewport_offset();
+            let step = snap.tick(Instant::now(), cur_vp, cur_sub, cell_h, sb_len);
+            if let SnapStep::Updated {
+                vp_offset,
+                sub_row_px,
+                ..
+            } = step
+            {
+                if vp_offset != cur_vp {
+                    term.scroll_viewport(vp_offset as isize - cur_vp as isize);
+                }
+                self.scroll_sub_px.set(sub_row_px);
+            }
+            step
+        });
+        self.scroll_snap.set(snap);
+
+        match step {
+            SnapStep::Idle => {}
+            SnapStep::Waiting => {
+                aimer::events::window::request_animation_frame();
+            }
+            SnapStep::Updated { done, .. } => {
+                self.session.mark_dirty();
+                if !done {
+                    aimer::events::window::request_animation_frame();
+                }
+            }
+        }
+    }
+
     /// Maps window-local pointer coordinates to `(visible_row, col)` clamped to grid bounds.
     fn point_to_cell(&self, pos: Vec2d) -> Option<(usize, usize)> {
         let (cell_w, cell_h, _) = self.cell_metrics.get();
@@ -403,10 +472,15 @@ impl TerminalViewElement {
             .pos_start_end()
             .map(|(start, _)| start)
             .unwrap_or(Vec2d { x: 0.0, y: 0.0 });
+        let sub_px = if self.scroll_settings.mode == ScrollMode::Smooth {
+            self.scroll_sub_px.get().clamp(0.0, cell_h)
+        } else {
+            0.0
+        };
         let col = ((pos.x - origin.x - self.padding) / cell_w)
             .floor()
             .max(0.0) as usize;
-        let row = ((pos.y - origin.y - self.padding_top) / cell_h)
+        let row = ((pos.y - origin.y - self.padding_top - sub_px) / cell_h)
             .floor()
             .max(0.0) as usize;
         Some((row.min(rows - 1), col.min(cols - 1)))
@@ -516,6 +590,7 @@ impl Drawable for TerminalViewElement {
         self.bounds.measure(&ctx.canvas, scale, size.width, size.height);
         let (cell_w, cell_h, _) = self.resolve_cell_metrics(ctx);
         self.sync_grid_size(logical_w, logical_h, cell_w, cell_h);
+        self.tick_scroll_snap(cell_h);
         self.drain_host_events();
 
         if !self.session.is_running() && !self.exit_notified.replace(true) {
@@ -551,6 +626,7 @@ impl Drawable for TerminalViewElement {
             || self.font_ver.get() != self.last_painted_font_ver.get()
             || self.blink_visible.get() != self.last_painted_cursor_vis.get()
             || self.drop_hovered != self.last_painted_drop_hovered.get()
+            || (self.scroll_sub_px.get() - self.last_painted_scroll_sub_px.get()).abs() > 1e-4
     }
 
     fn paint(&self, ctx: &BuildContext) {
@@ -611,12 +687,24 @@ impl Drawable for TerminalViewElement {
 
             let rows = term.rows();
             let cols = term.cols();
+            let sb_len = term.scrollback_len();
+            let vp_offset = term.viewport_offset();
+            let sub_px = if self.scroll_settings.mode == ScrollMode::Smooth
+                && sb_len > 0
+                && vp_offset < sb_len
+            {
+                self.scroll_sub_px.get().clamp(0.0, cell_h)
+            } else {
+                if self.scroll_sub_px.get() != 0.0 {
+                    self.scroll_sub_px.set(0.0);
+                }
+                0.0
+            };
 
-            for r in 0..rows {
-                let Some(row) = term.visible_row(r) else {
-                    continue;
-                };
-                let y = origin_y + (r as f32) * cell_h;
+            let clip_h = (logical_h - origin_y - self.padding).max(cell_h);
+            canvas.push_clip(Rect::new(0.0, origin_y, logical_w, clip_h), [0.0; 4]);
+
+            let mut paint_row = |row: &crate::terminal::Row, abs_row: usize, y: f32| {
                 let cells = row.cells();
                 let mut c = 0usize;
 
@@ -697,7 +785,6 @@ impl Drawable for TerminalViewElement {
 
                 // Draw search match highlights for this row.
                 if !self.search_matches.is_empty() {
-                    let abs_row = term.visible_to_abs_row(r);
                     for (m_idx, m) in self.search_matches.iter().enumerate() {
                         if m.abs_row != abs_row {
                             continue;
@@ -716,7 +803,6 @@ impl Drawable for TerminalViewElement {
 
                 // Draw selection overlay for this row as a single coalesced rect.
                 if let Some(sel) = active_sel {
-                    let abs_row = term.visible_to_abs_row(r);
                     let mut sel_start: Option<usize> = None;
                     let mut sel_end: usize = 0;
                     for col_idx in 0..cols {
@@ -733,15 +819,31 @@ impl Drawable for TerminalViewElement {
                         canvas.fill_rect(Rect::new(sx, y, sw, cell_h), self.theme.selection);
                     }
                 }
+            };
+
+            if sub_px > 0.0 {
+                let top_abs = sb_len - vp_offset - 1;
+                if let Some(row) = term.row_at_abs(top_abs) {
+                    paint_row(row, top_abs, origin_y - cell_h + sub_px);
+                }
+            }
+
+            for r in 0..rows {
+                let Some(row) = term.visible_row(r) else {
+                    continue;
+                };
+                let abs_row = term.visible_to_abs_row(r);
+                let y = origin_y + (r as f32) * cell_h + sub_px;
+                paint_row(row, abs_row, y);
             }
 
             // Draw cursor when on live viewport and cursor is visible (respecting blink while focused).
             let cursor_blink_on = !focused || self.blink_visible.get();
-            if term.viewport_offset() == 0 && term.modes().cursor_visible && cursor_blink_on {
+            if vp_offset == 0 && term.modes().cursor_visible && cursor_blink_on {
                 let cursor = term.cursor();
                 if cursor.row < rows && cursor.col < cols {
                     let cx = origin_x + (cursor.col as f32) * cell_w;
-                    let cy = origin_y + (cursor.row as f32) * cell_h;
+                    let cy = origin_y + (cursor.row as f32) * cell_h + sub_px;
                     let color = self.theme.cursor;
 
                     match term.modes().cursor_shape {
@@ -774,16 +876,23 @@ impl Drawable for TerminalViewElement {
                 }
             }
 
+            canvas.pop_clip();
+
             // Draw a subtle vertical scrollbar thumb when scrolled up in history.
-            let sb_len = term.scrollback_len();
-            let vp_offset = term.viewport_offset();
-            if sb_len > 0 && vp_offset > 0 {
+            if sb_len > 0 && (vp_offset > 0 || sub_px > 0.0) {
                 let track_top = origin_y;
                 let track_h = (logical_h - origin_y - self.padding).max(20.0);
                 let total_lines = (sb_len + rows) as f32;
                 let thumb_h = ((rows as f32 / total_lines) * track_h).clamp(24.0, track_h);
-                let scroll_ratio = 1.0 - (vp_offset as f32 / sb_len as f32);
-                let thumb_y = track_top + scroll_ratio * (track_h - thumb_h);
+                let thumb_y = scrollbar_thumb_y(
+                    track_top,
+                    track_h,
+                    thumb_h,
+                    vp_offset,
+                    sub_px,
+                    cell_h,
+                    sb_len,
+                );
                 let thumb_w = 4.0;
                 let thumb_x = (logical_w - thumb_w - 3.0).max(0.0);
                 canvas.fill_rect_with_border(
@@ -795,6 +904,7 @@ impl Drawable for TerminalViewElement {
                 );
             }
 
+            self.last_painted_scroll_sub_px.set(sub_px);
             term.clear_dirty();
         });
 
@@ -1091,15 +1201,19 @@ impl EventElement for TerminalViewElement {
                 // emits short `Started -> Moved -> Ended` bursts whose sub-line deltas must
                 // accumulate smoothly across bursts (direction reversal resets automatically).
                 let cell_h = self.cell_metrics.get().1.max(12.0);
-                let mut rem = self.scroll_remainder_px.get();
-                let lines = accumulate_scroll_lines(&mut rem, delta.y, cell_h);
-                self.scroll_remainder_px.set(rem);
+                let scaled_delta_y = delta.y * ScrollSettings::clamp_speed(self.scroll_settings.speed);
+                let mods = convert_modifiers(AimerModifiers::current());
+                let mouse_reporting = self
+                    .session
+                    .with_terminal(|term| term.modes().mouse_mode != MouseMode::None && !mods.shift);
 
                 note_scroll_used();
-                if lines != 0 {
-                    let mods = convert_modifiers(AimerModifiers::current());
-                    let forwarded = self.session.with_terminal(|term| {
-                        if term.modes().mouse_mode != MouseMode::None && !mods.shift {
+                if mouse_reporting {
+                    let mut rem = self.scroll_remainder_px.get();
+                    let lines = accumulate_scroll_lines(&mut rem, scaled_delta_y, cell_h);
+                    self.scroll_remainder_px.set(rem);
+                    if lines != 0 {
+                        let bytes = self.session.with_terminal(|term| {
                             let btn = if lines > 0 {
                                 MouseButton::WheelUp
                             } else {
@@ -1120,22 +1234,56 @@ impl EventElement for TerminalViewElement {
                                     buf.extend_from_slice(&b);
                                 }
                             }
-                            Some(buf)
-                        } else {
-                            None
+                            buf
+                        });
+                        if !bytes.is_empty() {
+                            let _ = self.session.write_bytes(&bytes);
                         }
-                    });
-
-                    if let Some(bytes) = forwarded {
-                        let _ = self.session.write_bytes(&bytes);
-                        return EventResult::consumed();
                     }
+                    return EventResult::consumed();
+                }
 
-                    self.session.with_terminal_mut(|term| {
-                        term.scroll_viewport(lines);
-                    });
-                    self.session.mark_dirty();
-                    return EventResult::consumed().with_redraw();
+                match self.scroll_settings.mode {
+                    ScrollMode::Smooth => {
+                        let cur_sub = self.scroll_sub_px.get();
+                        let mut changed = false;
+                        self.session.with_terminal_mut(|term| {
+                            let sb_len = term.scrollback_len();
+                            let cur_vp = term.viewport_offset();
+                            let (next_vp, next_sub) =
+                                apply_smooth_scroll(cur_vp, cur_sub, scaled_delta_y, cell_h, sb_len);
+                            if next_vp != cur_vp {
+                                term.scroll_viewport(next_vp as isize - cur_vp as isize);
+                                changed = true;
+                            }
+                            if (next_sub - cur_sub).abs() > 1e-4 {
+                                changed = true;
+                            }
+                            self.scroll_sub_px.set(next_sub);
+                        });
+                        if changed {
+                            let mut snap = self.scroll_snap.get();
+                            snap.on_scroll(Instant::now());
+                            self.scroll_snap.set(snap);
+                            self.session.mark_dirty();
+                            return EventResult::consumed().with_redraw();
+                        }
+                    }
+                    ScrollMode::Line => {
+                        if self.scroll_sub_px.get() != 0.0 {
+                            self.scroll_sub_px.set(0.0);
+                        }
+                        let mut rem = self.scroll_remainder_px.get();
+                        let lines = accumulate_scroll_lines(&mut rem, scaled_delta_y, cell_h);
+                        self.scroll_remainder_px.set(rem);
+                        if lines != 0 {
+                            self.session.with_terminal_mut(|term| {
+                                term.scroll_viewport(lines);
+                            });
+                            self.session.mark_dirty();
+                            return EventResult::consumed().with_redraw();
+                        }
+                    }
                 }
                 EventResult::consumed()
             }
@@ -1181,7 +1329,7 @@ impl EventElement for TerminalViewElement {
                 if is_paste {
                     if let Ok(text) = aimer::native::clipboard::get_text() {
                         self.clear_selection();
-                        self.session.with_terminal_mut(|t| t.reset_viewport());
+                        self.reset_viewport();
                         let _ = self.session.send_paste(&text);
                         self.session.mark_dirty();
                         return EventResult::consumed().with_redraw();
@@ -1194,7 +1342,7 @@ impl EventElement for TerminalViewElement {
                 }
                 self.clear_selection();
                 self.reset_cursor_blink();
-                self.session.with_terminal_mut(|t| t.reset_viewport());
+                self.reset_viewport();
                 let _ = self
                     .session
                     .send_key(TermKey::Char(*ch), convert_modifiers(*modifiers));
@@ -1213,7 +1361,7 @@ impl EventElement for TerminalViewElement {
                 }
                 self.clear_selection();
                 self.reset_cursor_blink();
-                self.session.with_terminal_mut(|t| t.reset_viewport());
+                self.reset_viewport();
                 let _ = self.session.write_bytes(text.as_bytes());
                 EventResult::consumed().with_redraw()
             }
@@ -1264,7 +1412,7 @@ impl EventElement for TerminalViewElement {
                         if is_paste {
                             if let Ok(text) = aimer::native::clipboard::get_text() {
                                 self.clear_selection();
-                                self.session.with_terminal_mut(|t| t.reset_viewport());
+                                self.reset_viewport();
                                 let _ = self.session.send_paste(&text);
                                 self.session.mark_dirty();
                                 return EventResult::consumed().with_redraw();
@@ -1277,7 +1425,7 @@ impl EventElement for TerminalViewElement {
 
                         if modifiers.ctrl || modifiers.alt {
                             self.clear_selection();
-                            self.session.with_terminal_mut(|t| t.reset_viewport());
+                            self.reset_viewport();
                             let _ = self
                                 .session
                                 .send_key(TermKey::Char(ch), convert_modifiers(*modifiers));
@@ -1295,7 +1443,7 @@ impl EventElement for TerminalViewElement {
                     return EventResult::ignored();
                 };
                 self.clear_selection();
-                self.session.with_terminal_mut(|t| t.reset_viewport());
+                self.reset_viewport();
                 let _ = self
                     .session
                     .send_key(term_key, convert_modifiers(*modifiers));
@@ -1317,12 +1465,14 @@ impl Rebuildable for TerminalViewElement {
         if let Some(prev) = old.option_any().and_then(|a| a.downcast_ref::<Self>()) {
             // If parent kept the same configured size, preserve any element-local zoom;
             // if parent changed the configured size (e.g. SalttyShell zoom), adopt the new size.
+            let mut font_changed = false;
             if (self.default_font_size - prev.default_font_size).abs() < f32::EPSILON {
                 let prev_size = prev.font_size.get();
                 if (prev_size - self.font_size.get()).abs() > f32::EPSILON {
                     self.font_size.set(prev_size);
                     self.cell_metrics.set((0.0, 0.0, 0.0));
                     self.font_ver.set(self.font_ver.get().wrapping_add(1));
+                    font_changed = true;
                 } else {
                     self.cell_metrics.set(prev.cell_metrics.get());
                     self.last_grid.set(prev.last_grid.get());
@@ -1330,6 +1480,7 @@ impl Rebuildable for TerminalViewElement {
             } else {
                 self.cell_metrics.set((0.0, 0.0, 0.0));
                 self.font_ver.set(self.font_ver.get().wrapping_add(1));
+                font_changed = true;
             }
             *self.selection.borrow_mut() = *prev.selection.borrow();
             self.selection_ver.set(prev.selection_ver.get());
@@ -1338,6 +1489,16 @@ impl Rebuildable for TerminalViewElement {
             self.last_mouse_motion_cell
                 .set(prev.last_mouse_motion_cell.get());
             self.scroll_remainder_px.set(prev.scroll_remainder_px.get());
+            let (prev_sub, prev_snap) =
+                if self.scroll_settings.mode == ScrollMode::Smooth && !font_changed {
+                    (prev.scroll_sub_px.get(), prev.scroll_snap.get())
+                } else {
+                    (0.0, ScrollSnap::new())
+                };
+            self.scroll_sub_px.set(prev_sub);
+            self.scroll_snap.set(prev_snap);
+            self.last_painted_scroll_sub_px
+                .set(prev.last_painted_scroll_sub_px.get());
             self.focused.set(prev.focused.get());
         }
     }
@@ -1381,21 +1542,6 @@ fn zoom_action_for_char(ch: char, modifiers: AimerModifiers) -> Option<ZoomActio
         '0' => Some(ZoomAction::Reset),
         _ => None,
     }
-}
-
-/// Accumulates sub-line scroll pixel deltas so slow trackpad/momentum ticks never drop.
-fn accumulate_scroll_lines(remainder_px: &mut f32, delta_px: f32, cell_h: f32) -> isize {
-    if delta_px == 0.0 || cell_h <= 0.0 {
-        return 0;
-    }
-    // Reset stale remainder when reversing scroll direction.
-    if (*remainder_px > 0.0 && delta_px < 0.0) || (*remainder_px < 0.0 && delta_px > 0.0) {
-        *remainder_px = 0.0;
-    }
-    let total = *remainder_px + delta_px;
-    let lines = (total / cell_h).trunc() as isize;
-    *remainder_px = total - (lines as f32) * cell_h;
-    lines
 }
 
 fn convert_pointer_button(btn: PointerButton) -> Option<MouseButton> {
@@ -1483,6 +1629,84 @@ mod tests {
         let node = elem.focus_node().expect("TerminalView must expose FocusNode");
         assert!(node.claims_tab(), "TerminalView must claim Tab for shell completion");
         assert!(node.holds_tab(), "TerminalView must hold Shift+Tab for shell completion");
+    }
+
+    #[test]
+    fn smooth_scroll_updates_sub_row_offset_and_hit_testing_without_waiting_for_full_line() {
+        let (session, _) = TerminalSession::for_test_capture(4, 20);
+        session.with_terminal_mut(|t| {
+            for i in 0..20 {
+                t.feed(format!("row {i}\r\n").as_bytes());
+            }
+        });
+
+        let elem = TerminalViewElement::from_widget(
+            TerminalView::new(Arc::clone(&session))
+                .padding(0.0)
+                .padding_top(0.0)
+                .scroll_settings(ScrollSettings::new(ScrollMode::Smooth, 1.0)),
+        );
+        elem.cell_metrics.set((10.0, 20.0, 16.0));
+        elem.bounds.save(1.0, 0.0, 0.0, 200.0, 80.0);
+
+        // A 7px scroll is less than one 20px row, yet smooth mode updates sub-row offset & redraws.
+        let res = elem.on_event(&ElementEvent::Scroll {
+            delta: Vec2d { x: 0.0, y: 7.0 },
+            phase: aimer::events::element::TouchPhase::Moved,
+            kind: aimer::events::element::ScrollDeltaKind::Pixel,
+            is_direct_manipulation: false,
+        });
+        assert!(res.is_consumed() && res.needs_redraw());
+        assert_eq!(session.with_terminal(|t| t.viewport_offset()), 0);
+        assert!((elem.scroll_sub_px.get() - 7.0).abs() < 1e-4);
+
+        // Visually, row 0 now occupies y = 7..27, so y = 25 must still map to row 0 (not row 1).
+        assert_eq!(elem.point_to_cell(Vec2d { x: 15.0, y: 25.0 }), Some((0, 1)));
+        assert_eq!(elem.point_to_cell(Vec2d { x: 15.0, y: 28.0 }), Some((1, 1)));
+
+        // Switching to Line mode via rebuild snaps sub-row offset back to 0.
+        let line_elem = TerminalViewElement::from_widget(
+            TerminalView::new(Arc::clone(&session))
+                .scroll_settings(ScrollSettings::new(ScrollMode::Line, 1.0)),
+        );
+        line_elem.adopt_runtime_state_from(&elem);
+        assert_eq!(line_elem.scroll_sub_px.get(), 0.0);
+    }
+
+    #[test]
+    fn line_scroll_mode_ignores_sub_line_redraw_until_full_row_accumulated() {
+        let (session, _) = TerminalSession::for_test_capture(4, 20);
+        session.with_terminal_mut(|t| {
+            for i in 0..20 {
+                t.feed(format!("row {i}\r\n").as_bytes());
+            }
+        });
+
+        let elem = TerminalViewElement::from_widget(
+            TerminalView::new(Arc::clone(&session))
+                .scroll_settings(ScrollSettings::new(ScrollMode::Line, 1.0)),
+        );
+        elem.cell_metrics.set((10.0, 20.0, 16.0));
+
+        let res1 = elem.on_event(&ElementEvent::Scroll {
+            delta: Vec2d { x: 0.0, y: 8.0 },
+            phase: aimer::events::element::TouchPhase::Moved,
+            kind: aimer::events::element::ScrollDeltaKind::Pixel,
+            is_direct_manipulation: false,
+        });
+        assert!(res1.is_consumed() && !res1.needs_redraw());
+        assert_eq!(elem.scroll_sub_px.get(), 0.0);
+        assert_eq!(session.with_terminal(|t| t.viewport_offset()), 0);
+
+        let res2 = elem.on_event(&ElementEvent::Scroll {
+            delta: Vec2d { x: 0.0, y: 12.0 },
+            phase: aimer::events::element::TouchPhase::Moved,
+            kind: aimer::events::element::ScrollDeltaKind::Pixel,
+            is_direct_manipulation: false,
+        });
+        assert!(res2.is_consumed() && res2.needs_redraw());
+        assert_eq!(elem.scroll_sub_px.get(), 0.0);
+        assert_eq!(session.with_terminal(|t| t.viewport_offset()), 1);
     }
 
     #[test]
