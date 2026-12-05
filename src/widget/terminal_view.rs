@@ -480,7 +480,9 @@ impl TerminalViewElement {
                         cb(title);
                     }
                 }
-                TerminalEvent::CwdChanged(_) | TerminalEvent::Bell => {}
+                TerminalEvent::CwdChanged(_)
+                | TerminalEvent::Notification(_)
+                | TerminalEvent::Bell => {}
             }
         }
     }

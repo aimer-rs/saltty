@@ -12,7 +12,9 @@ use std::thread::{self, JoinHandle};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::terminal::{Modifiers, TermKey, Terminal, encode_key, encode_paste};
+use crate::terminal::{
+    Modifiers, TermKey, Terminal, TerminalNotification, encode_key, encode_paste,
+};
 
 /// Configuration for spawning a PTY shell session.
 #[derive(Debug, Clone)]
@@ -100,6 +102,8 @@ pub struct TerminalSession {
     child_pid: Option<u32>,
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    title_version: Arc<AtomicU64>,
+    notification_version: Arc<AtomicU64>,
     _reader_thread: Option<JoinHandle<()>>,
 }
 
@@ -173,11 +177,15 @@ impl TerminalSession {
         }));
         let running = Arc::new(AtomicBool::new(true));
         let generation = Arc::new(AtomicU64::new(1));
+        let title_version = Arc::new(AtomicU64::new(0));
+        let notification_version = Arc::new(AtomicU64::new(0));
 
         let term_bg = Arc::clone(&terminal);
         let ctrl_bg = Arc::clone(&control);
         let running_bg = Arc::clone(&running);
         let gen_bg = Arc::clone(&generation);
+        let title_ver_bg = Arc::clone(&title_version);
+        let notif_ver_bg = Arc::clone(&notification_version);
 
         let reader_thread = thread::Builder::new()
             .name("saltty-pty-reader".to_string())
@@ -187,12 +195,16 @@ impl TerminalSession {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let replies = {
+                            let (replies, title_ver, notif_ver) = {
                                 let mut term = term_bg
                                     .lock()
                                     .expect("terminal mutex poisoned in PTY reader");
                                 term.feed(&buf[..n]);
-                                term.take_replies()
+                                (
+                                    term.take_replies(),
+                                    term.title_version(),
+                                    term.notification_version(),
+                                )
                             };
                             if !replies.is_empty() {
                                 if let Ok(mut ctrl) = ctrl_bg.lock() {
@@ -200,6 +212,8 @@ impl TerminalSession {
                                     let _ = ctrl.writer.flush();
                                 }
                             }
+                            title_ver_bg.store(title_ver, Ordering::Release);
+                            notif_ver_bg.store(notif_ver, Ordering::Release);
                             gen_bg.fetch_add(1, Ordering::Release);
                             if let Some(cb) = &on_update {
                                 cb();
@@ -224,6 +238,8 @@ impl TerminalSession {
             child_pid,
             running,
             generation,
+            title_version,
+            notification_version,
             _reader_thread: Some(reader_thread),
         })
     }
@@ -301,6 +317,24 @@ impl TerminalSession {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Monotonically increasing counter bumped whenever the terminal title changes via OSC 0/2.
+    #[inline]
+    pub fn title_version(&self) -> u64 {
+        self.title_version.load(Ordering::Acquire)
+    }
+
+    /// Monotonically increasing counter bumped whenever a desktop notification is emitted
+    /// via OSC 9, OSC 777, or OSC 99.
+    #[inline]
+    pub fn notification_version(&self) -> u64 {
+        self.notification_version.load(Ordering::Acquire)
+    }
+
+    /// Drains any pending desktop notifications emitted by the terminal stream.
+    pub fn take_notifications(&self) -> Vec<TerminalNotification> {
+        self.with_terminal_mut(|t| t.take_notifications())
+    }
+
     /// Bumps the generation counter so attached widgets know to repaint.
     #[inline]
     pub fn mark_dirty(&self) {
@@ -316,7 +350,12 @@ impl TerminalSession {
     /// Runs a mutable closure against the locked `Terminal`.
     pub fn with_terminal_mut<R>(&self, f: impl FnOnce(&mut Terminal) -> R) -> R {
         let mut term = self.terminal.lock().expect("terminal mutex poisoned");
-        f(&mut term)
+        let result = f(&mut term);
+        self.title_version
+            .store(term.title_version(), Ordering::Release);
+        self.notification_version
+            .store(term.notification_version(), Ordering::Release);
+        result
     }
 
     /// Returns `true` while the child process / PTY reader is still active.
@@ -392,6 +431,8 @@ impl TerminalSession {
             child_pid: None,
             running: Arc::new(AtomicBool::new(true)),
             generation: Arc::new(AtomicU64::new(0)),
+            title_version: Arc::new(AtomicU64::new(0)),
+            notification_version: Arc::new(AtomicU64::new(0)),
             _reader_thread: None,
         });
         (session, captured)

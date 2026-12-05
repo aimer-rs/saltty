@@ -8,5 +8,5 @@ input = "e769597416362610a1713d85bbaa3ad95b9f1ca0fe92fab5a479dbfa2b51ce83"
 output = "04e38ae0806633ea127bfb8a189a8f605f2be3cc62f835ea7d910d086ac67fe8"
 
 [steps."sync:builds/macos/saltty/Info.plist"]
-input = "a6b3233ce25eddfbc29e00a4fc1afbc9c1402143604f80dfa02970d4cf971b2a"
-output = "1c0056e4644c345bd8abbf46cbf4261edd3f8f7640ed898520b32620a86e7ffa"
+input = "658c9b459fd2fcf113dd0ea869ba7ccbb2fd35ca690d3ce34e11b6d27d97ae88"
+output = "9895ccdaf3ed29c623ba5506d623e096e53204339f1a6cdde338a80063ad416a"

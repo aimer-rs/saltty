@@ -3,7 +3,7 @@
 use std::cell::{Cell as StdCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use aimer::time::Instant;
 
 use aimer::canvas::{
     Canvas, FontFamily, FontStyle, Rect, RenderColor, TextHorizontalAlign, TextOverflowMode,
@@ -28,6 +28,7 @@ pub struct TabBarItem {
     pub animate_open: bool,
     pub created_at: Instant,
     pub closing_at: Option<Instant>,
+    pub pulse_at: Option<Instant>,
 }
 
 /// Top titlebar tab strip widget supporting X-axis open/close animations and horizontal drag reorder.
@@ -42,6 +43,8 @@ pub struct TabBar {
     on_select: Rc<dyn Fn(u64)>,
     on_reorder: Rc<dyn Fn(usize, usize)>,
     on_close_finished: Rc<dyn Fn(u64)>,
+    needs_update: Option<Rc<dyn Fn() -> bool>>,
+    on_update: Option<Rc<dyn Fn()>>,
 }
 
 impl TabBar {
@@ -62,12 +65,27 @@ impl TabBar {
             on_select: Rc::new(on_select),
             on_reorder: Rc::new(on_reorder),
             on_close_finished: Rc::new(on_close_finished),
+            needs_update: None,
+            on_update: None,
         }
     }
 
     /// Sets the visual theme.
     pub fn theme(mut self, theme: TerminalTheme) -> Self {
         self.theme = theme;
+        self
+    }
+
+    /// Registers a lightweight dirty check queried during `paint_needs_recording` so external
+    /// updates (such as background tab title changes) can wake an otherwise idle tab bar.
+    pub fn needs_update(mut self, check: impl Fn() -> bool + 'static) -> Self {
+        self.needs_update = Some(Rc::new(check));
+        self
+    }
+
+    /// Registers a per-frame callback invoked during the tab bar's update/paint pass.
+    pub fn on_update(mut self, callback: impl Fn() + 'static) -> Self {
+        self.on_update = Some(Rc::new(callback));
         self
     }
 }
@@ -88,6 +106,8 @@ impl Widget for TabBar {
             on_select: RefCell::new(self.on_select),
             on_reorder: RefCell::new(self.on_reorder),
             on_close_finished: RefCell::new(self.on_close_finished),
+            needs_update: self.needs_update,
+            on_update: self.on_update,
             last_width: StdCell::new(890.0),
             bounds: InteractionBounds::new(),
             drag: RefCell::new(None),
@@ -119,6 +139,8 @@ struct TabBarElement {
     on_select: RefCell<Rc<dyn Fn(u64)>>,
     on_reorder: RefCell<Rc<dyn Fn(usize, usize)>>,
     on_close_finished: RefCell<Rc<dyn Fn(u64)>>,
+    needs_update: Option<Rc<dyn Fn() -> bool>>,
+    on_update: Option<Rc<dyn Fn()>>,
     last_width: StdCell<f32>,
     bounds: InteractionBounds,
     drag: RefCell<Option<DragState>>,
@@ -136,6 +158,7 @@ impl TabBarElement {
     const DRAG_THRESHOLD_PX: f32 = 4.0;
     const OPEN_DURATION_SECS: f32 = 0.17;
     const CLOSE_DURATION_SECS: f32 = 0.14;
+    const PULSE_DURATION_SECS: f32 = 0.72;
 
     fn bump_paint(&self) {
         self.paint_ver.set(self.paint_ver.get().wrapping_add(1));
@@ -156,8 +179,9 @@ impl TabBarElement {
         for item in items.iter() {
             let (factor, animating, done_closing) =
                 tab_width_factor(item, now, Self::OPEN_DURATION_SECS, Self::CLOSE_DURATION_SECS);
+            let (_, pulsing) = tab_pulse_strength(item.pulse_at, now, Self::PULSE_DURATION_SECS);
             factors.push(factor);
-            if animating {
+            if animating || pulsing {
                 any_animating = true;
             }
             if done_closing {
@@ -218,6 +242,10 @@ impl Drawable for TabBarElement {
                 }
             }
         }
+
+        if let Some(cb) = &self.on_update {
+            cb();
+        }
     }
 
     fn interaction_size(&self, ctx: &BuildContext) -> Option<ResolvedSize> {
@@ -234,9 +262,13 @@ impl Drawable for TabBarElement {
 
     fn paint_needs_recording(&self, _ctx: &BuildContext) -> bool {
         self.paint_ver.get() != self.last_painted_ver.get()
+            || self.needs_update.as_ref().is_some_and(|check| check())
     }
 
     fn paint(&self, ctx: &BuildContext) {
+        if let Some(cb) = &self.on_update {
+            cb();
+        }
         let size = self.computed_size(ctx);
         let scale = ctx.scale.max(1.0);
         let logical_w = size.width / scale;
@@ -264,20 +296,34 @@ impl Drawable for TabBarElement {
             } else {
                 items[0].title.as_str()
             };
+            let (pulse, _) = tab_pulse_strength(items[0].pulse_at, now, Self::PULSE_DURATION_SECS);
             let muted = self.theme.title_muted;
+            let text_color = if pulse > 0.0 {
+                let lerp = |a: u8, b: u8| -> u8 {
+                    (a as f32 + (b as f32 - a as f32) * pulse).round().clamp(0.0, 255.0) as u8
+                };
+                RenderColor::rgba8(
+                    lerp(muted[0], 244),
+                    lerp(muted[1], 114),
+                    lerp(muted[2], 182),
+                    255,
+                )
+            } else {
+                RenderColor::rgba8(muted[0], muted[1], muted[2], muted[3])
+            };
             let baseline_y = (self.height * 0.5) + 13.0 * 0.36;
             canvas.draw_text_styled(
                 Arc::<str>::from(title),
                 CupidVec2d::new(self.left_inset, baseline_y),
                 13.0,
-                RenderColor::rgba8(muted[0], muted[1], muted[2], muted[3]),
+                text_color,
                 Some((logical_w - self.left_inset - self.right_inset).max(40.0)),
                 None,
                 TextOverflowMode::Ellipsis,
                 TextHorizontalAlign::Left,
                 self.font_family,
                 FontStyle::Normal,
-                400,
+                if pulse > 0.25 { 600 } else { 400 },
                 None,
                 true,
             );
@@ -344,12 +390,14 @@ impl Drawable for TabBarElement {
                     continue;
                 }
             }
-            self.draw_tab(&canvas, item, x, pill_y, w, pill_radius, false);
+            let (pulse, _) = tab_pulse_strength(item.pulse_at, now, Self::PULSE_DURATION_SECS);
+            self.draw_tab(&canvas, item, x, pill_y, w, pill_radius, false, pulse);
         }
 
         if let Some((idx, dx, w)) = dragged_draw {
             if let Some(item) = items.get(idx) {
-                self.draw_tab(&canvas, item, dx, pill_y, w, pill_radius, true);
+                let (pulse, _) = tab_pulse_strength(item.pulse_at, now, Self::PULSE_DURATION_SECS);
+                self.draw_tab(&canvas, item, dx, pill_y, w, pill_radius, true, pulse);
             }
         }
 
@@ -368,6 +416,7 @@ impl TabBarElement {
         w: f32,
         radius: [f32; 4],
         is_dragged: bool,
+        pulse: f32,
     ) {
         let (text_color, weight) = if item.active || is_dragged {
             let fill = if is_dragged {
@@ -375,17 +424,42 @@ impl TabBarElement {
             } else {
                 RenderColor::rgba8(44, 49, 60, 255)
             };
-            let border_color =
-                RenderColor::rgba8(244, 114, 182, if is_dragged { 220 } else { 135 });
+            let base_border_alpha: f32 = if is_dragged { 220.0 } else { 135.0 };
+            let border_alpha = (base_border_alpha + pulse * (255.0 - base_border_alpha))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let border_width = 1.0 + pulse * 1.25;
+            let border_color = RenderColor::rgba8(244, 114, 182, border_alpha);
             canvas.fill_rect_with_border(
                 Rect::new(x, y, w, Self::PILL_HEIGHT),
                 fill,
                 radius,
-                1.0,
+                border_width,
                 border_color,
             );
+            if pulse > 0.0 {
+                let glow_alpha = (pulse * 78.0).round().clamp(0.0, 255.0) as u8;
+                canvas.fill_rect_with_border(
+                    Rect::new(x, y, w, Self::PILL_HEIGHT),
+                    RenderColor::rgba8(244, 114, 182, glow_alpha),
+                    radius,
+                    0.0,
+                    RenderColor::transparent(),
+                );
+            }
             (RenderColor::rgba8(244, 114, 182, 255), 700u16)
         } else {
+            if pulse > 0.0 {
+                let glow_alpha = (pulse * 56.0).round().clamp(0.0, 255.0) as u8;
+                let border_alpha = (pulse * 180.0).round().clamp(0.0, 255.0) as u8;
+                canvas.fill_rect_with_border(
+                    Rect::new(x, y, w, Self::PILL_HEIGHT),
+                    RenderColor::rgba8(244, 114, 182, glow_alpha),
+                    radius,
+                    1.0,
+                    RenderColor::rgba8(244, 114, 182, border_alpha),
+                );
+            }
             (RenderColor::rgba8(166, 173, 190, 255), 400u16)
         };
 
@@ -561,6 +635,25 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - clamped).powi(3)
 }
 
+/// Computes `(pulse_strength, still_pulsing)` in `0.0..=1.0` for a double-pulse highlight.
+pub(crate) fn tab_pulse_strength(
+    pulse_at: Option<Instant>,
+    now: Instant,
+    duration_secs: f32,
+) -> (f32, bool) {
+    let Some(started_at) = pulse_at else {
+        return (0.0, false);
+    };
+    let elapsed = now.saturating_duration_since(started_at).as_secs_f32();
+    if elapsed >= duration_secs || duration_secs <= 0.0 {
+        return (0.0, false);
+    }
+    let p = (elapsed / duration_secs).clamp(0.0, 1.0);
+    let wave = (p * 2.0 * std::f32::consts::PI).sin().abs();
+    let decay = 1.0 - p * 0.45;
+    ((wave * decay).clamp(0.0, 1.0), true)
+}
+
 /// Computes `(width_factor, still_animating, finished_closing)` for a tab at `now`.
 fn tab_width_factor(
     item: &TabBarItem,
@@ -689,6 +782,7 @@ mod tests {
                 animate_open: false,
                 created_at: now,
                 closing_at: None,
+                pulse_at: None,
             },
             TabBarItem {
                 id: 2,
@@ -697,6 +791,7 @@ mod tests {
                 animate_open: false,
                 created_at: now,
                 closing_at: None,
+                pulse_at: None,
             },
         ];
 
@@ -732,5 +827,31 @@ mod tests {
         app.render_frame();
 
         assert_eq!(*reordered.borrow(), vec![(1, 0)]);
+    }
+
+    #[test]
+    fn pulse_strength_peaks_twice_and_stops_after_duration() {
+        use std::time::Duration;
+
+        let start = Instant::now();
+        assert_eq!(tab_pulse_strength(None, start, 0.72), (0.0, false));
+
+        let (first_peak, active1) =
+            tab_pulse_strength(Some(start), start + Duration::from_millis(180), 0.72);
+        assert!(active1);
+        assert!(first_peak > 0.8, "expected strong first peak, got {first_peak}");
+
+        let (second_peak, active2) =
+            tab_pulse_strength(Some(start), start + Duration::from_millis(540), 0.72);
+        assert!(active2);
+        assert!(
+            second_peak > 0.5 && second_peak < first_peak,
+            "expected decaying second peak, got {second_peak} vs {first_peak}"
+        );
+
+        assert_eq!(
+            tab_pulse_strength(Some(start), start + Duration::from_millis(750), 0.72),
+            (0.0, false)
+        );
     }
 }

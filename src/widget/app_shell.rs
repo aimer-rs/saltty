@@ -5,18 +5,20 @@ use std::cell::{Cell as StdCell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use aimer::time::Instant;
 
 use aimer::input::TextEditingController;
 use aimer::modal::{Modal, ModalHandle, ModalScope};
+use aimer::provider::{Observation, Provider, ProviderContext, ProviderHandle};
 use aimer::shortcut::menu::{AppMenu, Menu, set_app_menu};
 use aimer::style::*;
 use aimer::*;
 
 use crate::pty::{PtyConfig, TerminalSession};
-use crate::terminal::{SearchMatch, format_dropped_paths};
+use crate::terminal::{SearchMatch, TerminalNotification, format_dropped_paths};
 
 use super::close_confirm_modal::CloseConfirmModal;
+use super::notifications::{NotificationTarget, shared_notifier};
 use super::palette::TerminalTheme;
 use super::search_bar::SearchBar;
 use super::tab_bar::{TabBar, TabBarItem};
@@ -155,6 +157,174 @@ struct TabEntry {
     animate_open: bool,
     created_at: Instant,
     closing_at: Option<Instant>,
+    pulse_at: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct TabTitleEntry {
+    id: u64,
+    title: String,
+    session: Arc<TerminalSession>,
+    synced_title_version: u64,
+    synced_notification_version: u64,
+    closing: bool,
+}
+
+/// Window-scoped provider state storing live titles and notification sync state for all tabs
+/// (selected and background).
+///
+/// Updating this store rebuilds only the subscribed [`ShellTabBar`] and notifies the native menu
+/// observer without rebuilding `SalttyShell` or the active `TerminalView`.
+#[derive(Clone, Default)]
+struct TabTitleStore {
+    entries: Vec<TabTitleEntry>,
+}
+
+impl TabTitleStore {
+    fn title_for(&self, tab_id: u64) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|e| e.id == tab_id)
+            .map(|e| e.title.as_str())
+    }
+
+    /// Lock-free check for whether any open tab has a newer OSC title or pending notification.
+    fn has_pending_updates(&self) -> bool {
+        self.entries.iter().any(|e| {
+            !e.closing
+                && (e.session.title_version() != e.synced_title_version
+                    || e.session.notification_version() != e.synced_notification_version)
+        })
+    }
+
+    /// Synchronizes cached titles from every open tab's terminal session.
+    fn sync_titles(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.closing {
+                continue;
+            }
+            let ver = entry.session.title_version();
+            if ver != entry.synced_title_version {
+                let title = entry.session.with_terminal(|t| t.title().to_string());
+                entry.synced_title_version = ver;
+                if entry.title != title {
+                    entry.title = title;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Drains pending desktop notifications emitted by any open tab (active or background).
+    fn drain_notifications(&mut self) -> Vec<(u64, String, TerminalNotification)> {
+        let mut out = Vec::new();
+        for entry in &mut self.entries {
+            if entry.closing {
+                continue;
+            }
+            let ver = entry.session.notification_version();
+            if ver != entry.synced_notification_version {
+                entry.synced_notification_version = ver;
+                for notif in entry.session.take_notifications() {
+                    out.push((entry.id, entry.title.clone(), notif));
+                }
+            }
+        }
+        out
+    }
+
+    fn open_titles(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| !e.closing)
+            .take(9)
+            .map(|e| e.title.clone())
+            .collect()
+    }
+}
+
+/// Stateless consumer widget that watches [`TabTitleStore`] so background tab title updates
+/// rebuild only the tab bar rather than the entire shell and active terminal viewport.
+#[derive(Clone, StatelessWidget)]
+struct ShellTabBar {
+    window_id: Rc<StdCell<Option<WindowId>>>,
+    items: Vec<TabBarItem>,
+    theme: TerminalTheme,
+    on_select: Rc<dyn Fn(u64)>,
+    on_notification_select: Rc<dyn Fn(u64)>,
+    on_reorder: Rc<dyn Fn(usize, usize)>,
+    on_close_finished: Rc<dyn Fn(u64)>,
+}
+
+impl ShellTabBar {
+    fn build(&self, ctx: &BuildContext) -> impl Widget {
+        let store = ctx.watch::<TabTitleStore>();
+        let handle = ProviderHandle::<TabTitleStore>::of(ctx);
+        let notifier = shared_notifier();
+        let items: Vec<TabBarItem> = self
+            .items
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                if let Some(title) = store.title_for(item.id) {
+                    item.title = title.to_string();
+                }
+                item
+            })
+            .collect();
+
+        let on_select = Rc::clone(&self.on_select);
+        let on_notification_select = Rc::clone(&self.on_notification_select);
+        let on_reorder = Rc::clone(&self.on_reorder);
+        let on_close_finished = Rc::clone(&self.on_close_finished);
+        let window_id = Rc::clone(&self.window_id);
+        let needs_handle = handle.clone();
+        let update_handle = handle;
+        let needs_notifier = Rc::clone(&notifier);
+        let update_notifier = notifier;
+
+        TabBar::new(
+            items,
+            move |tab_id| on_select(tab_id),
+            move |from, to| on_reorder(from, to),
+            move |tab_id| on_close_finished(tab_id),
+        )
+        .theme(self.theme.clone())
+        .needs_update(move || {
+            needs_handle.read().has_pending_updates()
+                || needs_notifier.borrow().has_pending_clicks()
+        })
+        .on_update(move || {
+            let current_window = window_id.get().unwrap_or(WindowId::MAIN);
+            if update_handle.read().has_pending_updates() {
+                let mut notifications = Vec::new();
+                update_handle.update(|store| {
+                    store.sync_titles();
+                    notifications = store.drain_notifications();
+                });
+                if !notifications.is_empty() {
+                    let mut desk = update_notifier.borrow_mut();
+                    for (tab_id, tab_title, notif) in &notifications {
+                        let target = NotificationTarget {
+                            window_id: current_window,
+                            tab_id: *tab_id,
+                        };
+                        desk.notify(target, tab_title, notif);
+                    }
+                }
+            }
+            if update_notifier.borrow().has_pending_clicks() {
+                if let Some(tab_id) = update_notifier
+                    .borrow_mut()
+                    .claim_clicked_tab_for(current_window)
+                {
+                    on_notification_select(tab_id);
+                }
+            }
+        })
+    }
 }
 
 /// Standalone Saltty window shell managing terminal tabs, shortcuts, multi-window, and modals.
@@ -209,6 +379,8 @@ struct SalttyShellState {
     font_size: f32,
     window_id: Rc<StdCell<Option<WindowId>>>,
     tabs: Vec<TabEntry>,
+    title_store: ProviderHandle<TabTitleStore>,
+    _title_observer: Observation,
     active_index: usize,
     next_id: u64,
     next_close_request_id: u64,
@@ -240,7 +412,40 @@ impl SalttyShellState {
             animate_open,
             created_at: Instant::now(),
             closing_at: None,
+            pulse_at: None,
         }
+    }
+
+    /// Reconciles `title_store` entries with `self.tabs` while preserving live synced titles.
+    fn sync_title_store_structure(&self) {
+        self.title_store.update(|store| {
+            let prev = std::mem::take(&mut store.entries);
+            store.entries = self
+                .tabs
+                .iter()
+                .map(|tab| {
+                    if let Some(existing) = prev.iter().find(|e| e.id == tab.id) {
+                        TabTitleEntry {
+                            id: tab.id,
+                            title: existing.title.clone(),
+                            session: Arc::clone(&tab.session),
+                            synced_title_version: existing.synced_title_version,
+                            synced_notification_version: existing.synced_notification_version,
+                            closing: tab.closing_at.is_some(),
+                        }
+                    } else {
+                        TabTitleEntry {
+                            id: tab.id,
+                            title: tab.title.clone(),
+                            session: Arc::clone(&tab.session),
+                            synced_title_version: 0,
+                            synced_notification_version: 0,
+                            closing: tab.closing_at.is_some(),
+                        }
+                    }
+                })
+                .collect();
+        });
     }
 
     fn dismiss_modal(&self) {
@@ -262,6 +467,7 @@ impl SalttyShellState {
         let open_count = self.tabs.iter().filter(|t| t.closing_at.is_none()).count();
         if open_count <= 1 {
             self.tabs.retain(|t| t.id != tab_id);
+            self.sync_title_store_structure();
             return true;
         }
 
@@ -280,6 +486,7 @@ impl SalttyShellState {
             }
         }
 
+        self.sync_title_store_structure();
         false
     }
 
@@ -305,15 +512,18 @@ impl SalttyShellState {
             self.tabs.remove(pos);
         }
         if self.tabs.is_empty() {
+            self.sync_title_store_structure();
             return true;
         }
         if let Some(aid) = active_id {
             if let Some(new_idx) = self.tabs.iter().position(|t| t.id == aid) {
                 self.active_index = new_idx;
+                self.sync_title_store_structure();
                 return false;
             }
         }
         self.active_index = self.active_index.min(self.tabs.len() - 1);
+        self.sync_title_store_structure();
         false
     }
 
@@ -330,6 +540,7 @@ impl SalttyShellState {
                 self.active_index = idx;
             }
         }
+        self.sync_title_store_structure();
     }
 
     /// Moves focus to the previous (`step = -1`) or next (`step = 1`) open tab, wrapping around.
@@ -428,21 +639,34 @@ impl SalttyShellState {
         self.dismiss_modal();
         self.pending_close_tab = None;
         let removed = self.tabs.remove(self.active_index);
+        let live_title = self
+            .title_store
+            .read()
+            .title_for(removed.id)
+            .map(str::to_string)
+            .unwrap_or(removed.title);
         if self.active_index >= self.tabs.len() {
             self.active_index = self.tabs.len().saturating_sub(1);
         }
-        Some((removed.session, removed.title))
+        self.sync_title_store_structure();
+        Some((removed.session, live_title))
     }
 }
 
 impl State<SalttyShell> for SalttyShellState {
     fn create(widget: SalttyShell) -> Self {
+        let title_store = ProviderHandle::new(TabTitleStore::default());
+        let title_observer = title_store.observe(|snapshot| {
+            sync_menu_titles_if_changed(&snapshot.open_titles());
+        });
         let mut state = Self {
             default_rows: widget.default_rows,
             default_cols: widget.default_cols,
             font_size: widget.initial_font_size,
             window_id: widget.window_id,
             tabs: Vec::new(),
+            title_store,
+            _title_observer: title_observer,
             active_index: 0,
             next_id: 1,
             next_close_request_id: 1,
@@ -465,18 +689,20 @@ impl State<SalttyShell> for SalttyShellState {
                 animate_open: false,
                 created_at: Instant::now(),
                 closing_at: None,
+                pulse_at: None,
             });
         } else {
             let first = state.spawn_tab(false);
             state.tabs.push(first);
         }
+        state.sync_title_store_structure();
         state
     }
 
     fn build(this: StateView<Self>, ctx: &BuildContext) -> impl Widget {
         // Bind menu bar commands to this shell's state and sync open tabs to the live native menu.
         bind_active_window_handler(this);
-        sync_menu_tabs_if_changed(&this.tabs);
+        sync_menu_titles_if_changed(&this.title_store.read().open_titles());
 
         let theme = TerminalTheme::default();
         let bg = Color::Rgba(
@@ -540,12 +766,15 @@ impl State<SalttyShell> for SalttyShellState {
                 animate_open: t.animate_open,
                 created_at: t.created_at,
                 closing_at: t.closing_at,
+                pulse_at: t.pulse_at,
             })
             .collect();
 
-        let tab_bar = TabBar::new(
-            tab_items,
-            move |tab_id| {
+        let tab_bar = ShellTabBar {
+            window_id: Rc::clone(&this.window_id),
+            items: tab_items,
+            theme: theme.clone(),
+            on_select: Rc::new(move |tab_id| {
                 this.set_state(move |state| {
                     if let Some(idx) = state
                         .tabs
@@ -555,21 +784,32 @@ impl State<SalttyShell> for SalttyShellState {
                         state.active_index = idx;
                     }
                 });
-            },
-            move |from, to| {
+            }),
+            on_notification_select: Rc::new(move |tab_id| {
+                this.set_state(move |state| {
+                    if let Some(idx) = state
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == tab_id && t.closing_at.is_none())
+                    {
+                        state.active_index = idx;
+                        state.tabs[idx].pulse_at = Some(Instant::now());
+                    }
+                });
+            }),
+            on_reorder: Rc::new(move |from, to| {
                 this.set_state(move |state| {
                     state.reorder_tab(from, to);
                 });
-            },
-            move |tab_id| {
+            }),
+            on_close_finished: Rc::new(move |tab_id| {
                 this.set_state(move |state| {
                     if state.finalize_close_tab(tab_id) {
                         state.close_this_window();
                     }
                 });
-            },
-        )
-        .theme(theme.clone())
+            }),
+        }
         .boxed();
 
         let body: AnyWidget = if let Some(tab) = active_tab {
@@ -611,23 +851,12 @@ impl State<SalttyShell> for SalttyShellState {
                         .search_highlights(Arc::clone(&search_matches), active_match)
                         .on_focus(move || {
                             bind_active_window_handler(this);
-                            sync_menu_tabs_if_changed(&this.tabs);
+                            sync_menu_titles_if_changed(&this.title_store.read().open_titles());
                         })
                         .on_exit(move || {
                             this.set_state(move |state| {
                                 if state.begin_close_tab(tab_id) {
                                     state.close_this_window();
-                                }
-                            });
-                        })
-                        .on_title_change(move |new_title| {
-                            this.set_state(move |state| {
-                                if let Some(entry) =
-                                    state.tabs.iter_mut().find(|t| t.id == tab_id)
-                                {
-                                    if entry.title != new_title {
-                                        entry.title = new_title;
-                                    }
                                 }
                             });
                         })
@@ -733,30 +962,26 @@ impl State<SalttyShell> for SalttyShellState {
             });
         }
 
-        shortcuts.child(
-            Container::new().color(bg).child(
-                Column::new().children([
-                    tab_bar,
-                    Expanded::new().box_child(body),
-                ]),
+        Provider::new().handle(this.title_store.clone()).child(
+            shortcuts.child(
+                Container::new().color(bg).child(
+                    Column::new().children([
+                        tab_bar,
+                        Expanded::new().box_child(body),
+                    ]),
+                ),
             ),
         )
     }
 }
 
-fn sync_menu_tabs_if_changed(tabs: &[TabEntry]) {
-    let titles: Vec<String> = tabs
-        .iter()
-        .filter(|t| t.closing_at.is_none())
-        .take(9)
-        .map(|t| t.title.clone())
-        .collect();
+fn sync_menu_titles_if_changed(titles: &[String]) {
     let changed = LAST_MENU_TABS.with(|slot| {
         let mut last = slot.borrow_mut();
-        if *last == titles {
+        if last.as_slice() == titles {
             false
         } else {
-            *last = titles.clone();
+            *last = titles.to_vec();
             true
         }
     });
@@ -782,6 +1007,7 @@ fn handle_shell_command(this: StateView<SalttyShellState>, cmd: ShellCommand) {
                 let tab = state.spawn_tab(true);
                 state.tabs.push(tab);
                 state.active_index = state.tabs.len() - 1;
+                state.sync_title_store_structure();
             });
         }
         ShellCommand::DetachTabToWindow => {
@@ -967,6 +1193,107 @@ mod tests {
             Some(WindowId::MAIN),
             "main window must close via WindowId::MAIN so secondary windows stay alive"
         );
+    }
+
+    #[test]
+    fn background_tab_osc_title_updates_tab_bar_while_unselected() {
+        let (bg_session, _) = TerminalSession::for_test_capture(24, 80);
+
+        let mut shell = SalttyShell::new(24, 80);
+        shell.initial_tab = Some((Arc::clone(&bg_session), "~".to_string()));
+
+        let mut app = AimerApp::start_headless(shell);
+        app.render_frame();
+
+        // Open a second tab so the first tab (`bg_session`) is no longer selected.
+        dispatch_shell_command(ShellCommand::NewTab);
+        app.render_frame();
+
+        // Emit an OSC 2 title update from the unselected background tab's process.
+        bg_session.with_terminal_mut(|t| t.feed(b"\x1b]2;background-job\x07"));
+        app.render_frame();
+        app.render_frame();
+
+        let titles = LAST_MENU_TABS.with(|slot| slot.borrow().clone());
+        assert_eq!(
+            titles.first().map(String::as_str),
+            Some("background-job"),
+            "unselected tab title should update in tab bar and menu, got {titles:?}"
+        );
+
+        // Repeated identical title must not bump `title_version`, while a new UTF-8 OSC 0 title
+        // and clearing to empty must both propagate while still unselected.
+        let ver_after_first = bg_session.title_version();
+        bg_session.with_terminal_mut(|t| t.feed(b"\x1b]2;background-job\x07"));
+        assert_eq!(bg_session.title_version(), ver_after_first);
+
+        bg_session.with_terminal_mut(|t| t.feed("\x1b]0;构建完成 🚀\x07".as_bytes()));
+        app.render_frame();
+        app.render_frame();
+        let titles = LAST_MENU_TABS.with(|slot| slot.borrow().clone());
+        assert_eq!(titles.first().map(String::as_str), Some("构建完成 🚀"));
+
+        bg_session.with_terminal_mut(|t| t.feed(b"\x1b]2;\x07"));
+        app.render_frame();
+        app.render_frame();
+        let titles = LAST_MENU_TABS.with(|slot| slot.borrow().clone());
+        assert_eq!(titles.first().map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn background_tab_osc_notification_dispatches_while_unselected() {
+        let notifier = shared_notifier();
+        notifier.borrow_mut().take_dispatched_for_test();
+
+        let (bg_session, _) = TerminalSession::for_test_capture(24, 80);
+        let mut shell = SalttyShell::new(24, 80);
+        shell.initial_tab = Some((Arc::clone(&bg_session), "claude".to_string()));
+
+        let mut app = AimerApp::start_headless(shell);
+        app.render_frame();
+
+        // Open a second tab so `bg_session` is unselected.
+        dispatch_shell_command(ShellCommand::NewTab);
+        app.render_frame();
+
+        // Emit OSC 9 and OSC 777 notifications from the unselected background tab.
+        bg_session.with_terminal_mut(|t| {
+            t.feed(b"\x1b]9;Waiting for input\x07");
+            t.feed(b"\x1b]777;notify;Agent;Tests passed\x07");
+        });
+        app.render_frame();
+        app.render_frame();
+
+        let dispatched = notifier.borrow_mut().take_dispatched_for_test();
+        let expected_target = NotificationTarget {
+            window_id: WindowId::MAIN,
+            tab_id: 1,
+        };
+        assert_eq!(
+            dispatched,
+            vec![
+                (
+                    expected_target,
+                    "claude".to_string(),
+                    "Waiting for input".to_string()
+                ),
+                (
+                    expected_target,
+                    "Agent".to_string(),
+                    "Tests passed".to_string()
+                ),
+            ]
+        );
+
+        // Clicking the notification focuses its window and switches active tab back to tab 1.
+        let notif_id = notifier
+            .borrow()
+            .last_notification_id_for_test()
+            .expect("notification id should be tracked");
+        notifier.borrow().simulate_click_for_test(notif_id);
+        app.render_frame();
+        app.render_frame();
+        assert!(!notifier.borrow().has_pending_clicks());
     }
 
     #[cfg(not(windows))]

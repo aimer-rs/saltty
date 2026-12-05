@@ -2,6 +2,7 @@
 
 pub mod app_shell;
 pub mod close_confirm_modal;
+pub(crate) mod notifications;
 pub mod palette;
 pub mod search_bar;
 pub mod tab_bar;
