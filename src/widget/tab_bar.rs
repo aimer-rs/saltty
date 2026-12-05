@@ -5,8 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use aimer::time::Instant;
 
+use aimer::animation::{Curve, PaintPresentation, curves};
 use aimer::canvas::{
-    Canvas, FontFamily, FontStyle, Rect, RenderColor, TextHorizontalAlign, TextOverflowMode,
+    Canvas, FontFamily, FontStyle, Mat3, Rect, RenderColor, TextHorizontalAlign, TextOverflowMode,
 };
 use aimer::cupid::utilities::Vec2d as CupidVec2d;
 use aimer::events::element::ElementEvent;
@@ -28,7 +29,25 @@ pub struct TabBarItem {
     pub animate_open: bool,
     pub created_at: Instant,
     pub closing_at: Option<Instant>,
-    pub pulse_at: Option<Instant>,
+}
+
+/// Tooltip metadata emitted when the pointer hovers over an ellipsized tab title.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabTooltip {
+    pub tab_id: u64,
+    pub title: String,
+    pub anchor_center_x: f32,
+    pub bar_width: f32,
+}
+
+#[derive(Clone, Debug)]
+struct EllipsizedTab {
+    tab_id: u64,
+    title: String,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
 }
 
 /// Top titlebar tab strip widget supporting X-axis open/close animations and horizontal drag reorder.
@@ -45,6 +64,8 @@ pub struct TabBar {
     on_close_finished: Rc<dyn Fn(u64)>,
     needs_update: Option<Rc<dyn Fn() -> bool>>,
     on_update: Option<Rc<dyn Fn()>>,
+    on_hover_tooltip: Option<Rc<dyn Fn(Option<TabTooltip>)>>,
+    layout_rects: Option<Rc<RefCell<Vec<(u64, f32, f32)>>>>,
 }
 
 impl TabBar {
@@ -67,12 +88,21 @@ impl TabBar {
             on_close_finished: Rc::new(on_close_finished),
             needs_update: None,
             on_update: None,
+            on_hover_tooltip: None,
+            layout_rects: None,
         }
     }
 
     /// Sets the visual theme.
     pub fn theme(mut self, theme: TerminalTheme) -> Self {
         self.theme = theme;
+        self
+    }
+
+    /// Shares live `(tab_id, x, width)` pill geometry so compositor overlays like `AnimatedPaint`
+    /// can align directly over any tab pill without re-recording the tab bar.
+    pub fn layout_rects(mut self, rects: Rc<RefCell<Vec<(u64, f32, f32)>>>) -> Self {
+        self.layout_rects = Some(rects);
         self
     }
 
@@ -86,6 +116,12 @@ impl TabBar {
     /// Registers a per-frame callback invoked during the tab bar's update/paint pass.
     pub fn on_update(mut self, callback: impl Fn() + 'static) -> Self {
         self.on_update = Some(Rc::new(callback));
+        self
+    }
+
+    /// Registers a callback invoked when the pointer enters or leaves an ellipsized tab title.
+    pub fn on_hover_tooltip(mut self, callback: impl Fn(Option<TabTooltip>) + 'static) -> Self {
+        self.on_hover_tooltip = Some(Rc::new(callback));
         self
     }
 }
@@ -108,12 +144,19 @@ impl Widget for TabBar {
             on_close_finished: RefCell::new(self.on_close_finished),
             needs_update: self.needs_update,
             on_update: self.on_update,
+            on_hover_tooltip: self.on_hover_tooltip,
+            layout_rects: self.layout_rects,
             last_width: StdCell::new(890.0),
             bounds: InteractionBounds::new(),
             drag: RefCell::new(None),
             paint_ver: StdCell::new(1),
             last_painted_ver: StdCell::new(0),
             finished_notified: RefCell::new(Vec::new()),
+            ellipsized_tabs: RefCell::new(Vec::new()),
+            hovered_tooltip: RefCell::new(None),
+            tab_full_widths: RefCell::new(Vec::new()),
+            hover_progress: RefCell::new(Vec::new()),
+            last_hover_tick: StdCell::new(Instant::now()),
         }
         .boxed()
     }
@@ -141,12 +184,19 @@ struct TabBarElement {
     on_close_finished: RefCell<Rc<dyn Fn(u64)>>,
     needs_update: Option<Rc<dyn Fn() -> bool>>,
     on_update: Option<Rc<dyn Fn()>>,
+    on_hover_tooltip: Option<Rc<dyn Fn(Option<TabTooltip>)>>,
+    layout_rects: Option<Rc<RefCell<Vec<(u64, f32, f32)>>>>,
     last_width: StdCell<f32>,
     bounds: InteractionBounds,
     drag: RefCell<Option<DragState>>,
     paint_ver: StdCell<u64>,
     last_painted_ver: StdCell<u64>,
     finished_notified: RefCell<Vec<u64>>,
+    ellipsized_tabs: RefCell<Vec<EllipsizedTab>>,
+    hovered_tooltip: RefCell<Option<TabTooltip>>,
+    tab_full_widths: RefCell<Vec<(u64, f32)>>,
+    hover_progress: RefCell<Vec<(u64, f32)>>,
+    last_hover_tick: StdCell<Instant>,
 }
 
 impl TabBarElement {
@@ -158,13 +208,61 @@ impl TabBarElement {
     const DRAG_THRESHOLD_PX: f32 = 4.0;
     const OPEN_DURATION_SECS: f32 = 0.17;
     const CLOSE_DURATION_SECS: f32 = 0.14;
-    const PULSE_DURATION_SECS: f32 = 0.72;
+    const HOVER_EXPAND_SECS: f32 = 0.16;
+    const MIN_NEIGHBOR_WIDTH: f32 = 56.0;
+    const HOVER_EXTRA_PAD: f32 = 24.0;
 
     fn bump_paint(&self) {
         self.paint_ver.set(self.paint_ver.get().wrapping_add(1));
     }
 
+    fn advance_hover_progress(&self, now: Instant) -> bool {
+        let prev_tick = self.last_hover_tick.replace(now);
+        let dt = now.saturating_duration_since(prev_tick).as_secs_f32().min(0.1);
+        let step = if dt <= 0.0 {
+            0.0
+        } else {
+            dt / Self::HOVER_EXPAND_SECS
+        };
+
+        let hovered_id = if self.drag.borrow().is_some() {
+            None
+        } else {
+            self.hovered_tooltip.borrow().as_ref().map(|t| t.tab_id)
+        };
+        let items = self.items.borrow();
+        let mut progress = self.hover_progress.borrow_mut();
+
+        // Keep entries only for current tabs.
+        progress.retain(|(id, _)| items.iter().any(|t| t.id == *id));
+        if let Some(hid) = hovered_id {
+            if !progress.iter().any(|(id, _)| *id == hid) {
+                progress.push((hid, 0.0));
+            }
+        }
+
+        let mut animating = false;
+        for (id, val) in progress.iter_mut() {
+            let target = if hovered_id == Some(*id) { 1.0 } else { 0.0 };
+            if (*val - target).abs() > 1e-3 {
+                if *val < target {
+                    *val = (*val + step).min(target);
+                } else {
+                    *val = (*val - step).max(target);
+                }
+                if (*val - target).abs() > 1e-3 {
+                    animating = true;
+                } else {
+                    *val = target;
+                }
+            }
+        }
+        progress.retain(|(id, val)| hovered_id == Some(*id) || *val > 1e-3);
+        animating
+    }
+
     fn compute_layout(&self, now: Instant) -> (Vec<(f32, f32)>, bool, Vec<u64>) {
+        let hover_animating = self.advance_hover_progress(now);
         let items = self.items.borrow();
         let inner_start_x = self.left_inset + Self::TRACK_INSET;
         let inner_w = (self.last_width.get()
@@ -172,16 +270,38 @@ impl TabBarElement {
             - self.right_inset
             - Self::TRACK_INSET * 2.0)
             .max(20.0);
+        let open_count = items.iter().filter(|t| t.closing_at.is_none()).count();
+        let full_widths = self.tab_full_widths.borrow();
+        let hover_progress = self.hover_progress.borrow();
         let mut factors = Vec::with_capacity(items.len());
-        let mut any_animating = false;
+        let mut any_animating = hover_animating;
         let mut finished_closing = Vec::new();
 
         for item in items.iter() {
-            let (factor, animating, done_closing) =
+            let (mut factor, animating, done_closing) =
                 tab_width_factor(item, now, Self::OPEN_DURATION_SECS, Self::CLOSE_DURATION_SECS);
-            let (_, pulsing) = tab_pulse_strength(item.pulse_at, now, Self::PULSE_DURATION_SECS);
+
+            if item.closing_at.is_none() && open_count > 1 {
+                let p = hover_progress
+                    .iter()
+                    .find(|(id, _)| *id == item.id)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(0.0);
+                if p > 0.0 {
+                    if let Some(&(_, text_w)) = full_widths.iter().find(|(id, _)| *id == item.id) {
+                        let target_factor = hover_expansion_factor(
+                            text_w + Self::HOVER_EXTRA_PAD,
+                            inner_w,
+                            open_count,
+                            Self::MIN_NEIGHBOR_WIDTH,
+                        );
+                        factor *= 1.0 + ease_out_cubic(p) * (target_factor - 1.0);
+                    }
+                }
+            }
+
             factors.push(factor);
-            if animating || pulsing {
+            if animating {
                 any_animating = true;
             }
             if done_closing {
@@ -195,6 +315,46 @@ impl TabBarElement {
 
     fn show_pill_mode(&self) -> bool {
         self.items.borrow().len() > 1
+    }
+
+    fn set_hovered_tooltip(&self, next: Option<TabTooltip>) {
+        let changed = {
+            let mut slot = self.hovered_tooltip.borrow_mut();
+            if *slot == next {
+                false
+            } else {
+                *slot = next.clone();
+                true
+            }
+        };
+        if changed {
+            self.bump_paint();
+            aimer::events::window::request_animation_frame();
+            if let Some(cb) = &self.on_hover_tooltip {
+                cb(next);
+            }
+        }
+    }
+
+    fn tooltip_at(&self, pos: Vec2d) -> Option<TabTooltip> {
+        let ellipsized = self.ellipsized_tabs.borrow();
+        let bar_width = self.last_width.get();
+        ellipsized.iter().find_map(|tab| {
+            if pos.x >= tab.x
+                && pos.x <= tab.x + tab.w
+                && pos.y >= tab.y
+                && pos.y <= tab.y + tab.h
+            {
+                Some(TabTooltip {
+                    tab_id: tab.tab_id,
+                    title: tab.title.clone(),
+                    anchor_center_x: tab.x + tab.w * 0.5,
+                    bar_width,
+                })
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -289,6 +449,8 @@ impl Drawable for TabBarElement {
             return;
         }
 
+        let mut ellipsized = Vec::new();
+
         // Single tab: clean vertically centered title beside the macOS traffic lights.
         if items.len() == 1 {
             let title = if items[0].title.is_empty() {
@@ -296,37 +458,46 @@ impl Drawable for TabBarElement {
             } else {
                 items[0].title.as_str()
             };
-            let (pulse, _) = tab_pulse_strength(items[0].pulse_at, now, Self::PULSE_DURATION_SECS);
             let muted = self.theme.title_muted;
-            let text_color = if pulse > 0.0 {
-                let lerp = |a: u8, b: u8| -> u8 {
-                    (a as f32 + (b as f32 - a as f32) * pulse).round().clamp(0.0, 255.0) as u8
-                };
-                RenderColor::rgba8(
-                    lerp(muted[0], 244),
-                    lerp(muted[1], 114),
-                    lerp(muted[2], 182),
-                    255,
-                )
-            } else {
-                RenderColor::rgba8(muted[0], muted[1], muted[2], muted[3])
-            };
+            let text_color = RenderColor::rgba8(muted[0], muted[1], muted[2], muted[3]);
+            let weight = 400u16;
+            let avail_w = (logical_w - self.left_inset - self.right_inset).max(40.0);
+            let (display_title, is_ellipsized) = ellipsize_to_width(title, avail_w, |s| {
+                ctx.canvas
+                    .measure_text_styled(s, 13.0, self.font_family, FontStyle::Normal, weight)
+            });
+            if is_ellipsized {
+                ellipsized.push(EllipsizedTab {
+                    tab_id: items[0].id,
+                    title: title.to_string(),
+                    x: self.left_inset,
+                    y: 0.0,
+                    w: avail_w,
+                    h: self.height,
+                });
+            }
+            if let Some(sink) = &self.layout_rects {
+                let mut out = sink.borrow_mut();
+                out.clear();
+                out.push((items[0].id, self.left_inset, avail_w));
+            }
             let baseline_y = (self.height * 0.5) + 13.0 * 0.36;
             canvas.draw_text_styled(
-                Arc::<str>::from(title),
+                Arc::<str>::from(display_title.as_ref()),
                 CupidVec2d::new(self.left_inset, baseline_y),
                 13.0,
                 text_color,
-                Some((logical_w - self.left_inset - self.right_inset).max(40.0)),
-                None,
-                TextOverflowMode::Ellipsis,
+                Some(avail_w),
+                Some(18.0),
+                TextOverflowMode::Clip,
                 TextHorizontalAlign::Left,
                 self.font_family,
                 FontStyle::Normal,
-                if pulse > 0.25 { 600 } else { 400 },
+                weight,
                 None,
                 true,
             );
+            *self.ellipsized_tabs.borrow_mut() = ellipsized;
             self.last_painted_ver.set(self.paint_ver.get());
             return;
         }
@@ -373,6 +544,16 @@ impl Drawable for TabBarElement {
 
         // Draw non-dragged tabs first, then draw the actively dragged pill on top.
         let mut dragged_draw: Option<(usize, f32, f32)> = None;
+        let hovered_id = if dragged_id.is_some() {
+            None
+        } else {
+            self.hovered_tooltip.borrow().as_ref().map(|t| t.tab_id)
+        };
+        let open_count = items.iter().filter(|t| t.closing_at.is_none()).count().max(1);
+        let inner_w = (track_w - Self::TRACK_INSET * 2.0).max(20.0);
+        let natural_tab_w = inner_w / (open_count as f32);
+        let natural_text_w = (natural_tab_w - 20.0).max(8.0);
+        let mut measured_widths = Vec::with_capacity(items.len());
 
         for (idx, item) in items.iter().enumerate() {
             let Some(&(x, w)) = rects.get(idx) else {
@@ -390,25 +571,78 @@ impl Drawable for TabBarElement {
                     continue;
                 }
             }
-            let (pulse, _) = tab_pulse_strength(item.pulse_at, now, Self::PULSE_DURATION_SECS);
-            self.draw_tab(&canvas, item, x, pill_y, w, pill_radius, false, pulse);
+            let is_hovered = hovered_id == Some(item.id);
+            let full_text_w = self.draw_tab(
+                ctx,
+                &canvas,
+                item,
+                x,
+                pill_y,
+                w,
+                pill_radius,
+                false,
+                is_hovered,
+            );
+            measured_widths.push((item.id, full_text_w));
+
+            // Keep tracking any tab whose title overflows its natural un-expanded width so
+            // expanding it on hover never cancels its own hover hit target.
+            if full_text_w > natural_text_w + 0.5 || natural_tab_w < 28.0 {
+                let label = if item.title.is_empty() {
+                    "~"
+                } else {
+                    item.title.as_str()
+                };
+                ellipsized.push(EllipsizedTab {
+                    tab_id: item.id,
+                    title: label.to_string(),
+                    x,
+                    y: track_y,
+                    w,
+                    h: Self::TRACK_HEIGHT,
+                });
+            }
         }
 
         if let Some((idx, dx, w)) = dragged_draw {
             if let Some(item) = items.get(idx) {
-                let (pulse, _) = tab_pulse_strength(item.pulse_at, now, Self::PULSE_DURATION_SECS);
-                self.draw_tab(&canvas, item, dx, pill_y, w, pill_radius, true, pulse);
+                let full_text_w = self.draw_tab(
+                    ctx,
+                    &canvas,
+                    item,
+                    dx,
+                    pill_y,
+                    w,
+                    pill_radius,
+                    true,
+                    false,
+                );
+                measured_widths.push((item.id, full_text_w));
             }
         }
 
+        if let Some(sink) = &self.layout_rects {
+            let mut out = sink.borrow_mut();
+            out.clear();
+            for (idx, item) in items.iter().enumerate() {
+                if let Some(&(x, w)) = rects.get(idx) {
+                    out.push((item.id, x, w));
+                }
+            }
+        }
+
+        *self.tab_full_widths.borrow_mut() = measured_widths;
+        *self.ellipsized_tabs.borrow_mut() = ellipsized;
         self.last_painted_ver.set(self.paint_ver.get());
     }
 }
 
 impl TabBarElement {
+    /// Draws one pill tab and returns the full un-truncated measured width of its title.
     #[allow(clippy::too_many_arguments)]
     fn draw_tab(
         &self,
+        ctx: &BuildContext,
         canvas: &Canvas,
         item: &TabBarItem,
         x: f32,
@@ -416,71 +650,80 @@ impl TabBarElement {
         w: f32,
         radius: [f32; 4],
         is_dragged: bool,
-        pulse: f32,
-    ) {
+        is_hovered: bool,
+    ) -> f32 {
         let (text_color, weight) = if item.active || is_dragged {
             let fill = if is_dragged {
                 RenderColor::rgba8(54, 60, 74, 255)
+            } else if is_hovered {
+                RenderColor::rgba8(48, 54, 66, 255)
             } else {
                 RenderColor::rgba8(44, 49, 60, 255)
             };
-            let base_border_alpha: f32 = if is_dragged { 220.0 } else { 135.0 };
-            let border_alpha = (base_border_alpha + pulse * (255.0 - base_border_alpha))
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let border_width = 1.0 + pulse * 1.25;
+            let border_alpha = if is_dragged {
+                220
+            } else if is_hovered {
+                175
+            } else {
+                135
+            };
             let border_color = RenderColor::rgba8(244, 114, 182, border_alpha);
             canvas.fill_rect_with_border(
                 Rect::new(x, y, w, Self::PILL_HEIGHT),
                 fill,
                 radius,
-                border_width,
+                1.0,
                 border_color,
             );
-            if pulse > 0.0 {
-                let glow_alpha = (pulse * 78.0).round().clamp(0.0, 255.0) as u8;
+            (RenderColor::rgba8(244, 114, 182, 255), 700u16)
+        } else {
+            if is_hovered {
                 canvas.fill_rect_with_border(
                     Rect::new(x, y, w, Self::PILL_HEIGHT),
-                    RenderColor::rgba8(244, 114, 182, glow_alpha),
+                    RenderColor::rgba8(40, 45, 55, 255),
                     radius,
                     0.0,
                     RenderColor::transparent(),
                 );
             }
-            (RenderColor::rgba8(244, 114, 182, 255), 700u16)
-        } else {
-            if pulse > 0.0 {
-                let glow_alpha = (pulse * 56.0).round().clamp(0.0, 255.0) as u8;
-                let border_alpha = (pulse * 180.0).round().clamp(0.0, 255.0) as u8;
-                canvas.fill_rect_with_border(
-                    Rect::new(x, y, w, Self::PILL_HEIGHT),
-                    RenderColor::rgba8(244, 114, 182, glow_alpha),
-                    radius,
-                    1.0,
-                    RenderColor::rgba8(244, 114, 182, border_alpha),
-                );
-            }
-            (RenderColor::rgba8(166, 173, 190, 255), 400u16)
+            let fg = if is_hovered {
+                RenderColor::rgba8(212, 218, 232, 255)
+            } else {
+                RenderColor::rgba8(166, 173, 190, 255)
+            };
+            (fg, 400u16)
         };
+
+        let label = if item.title.is_empty() {
+            "~"
+        } else {
+            item.title.as_str()
+        };
+        let full_text_w = ctx.canvas.measure_text_styled(
+            label,
+            12.0,
+            self.font_family,
+            FontStyle::Normal,
+            weight,
+        );
 
         // Only draw label once tab is wide enough to hold text cleanly.
         if w >= 28.0 {
-            let label = if item.title.is_empty() {
-                "~"
-            } else {
-                item.title.as_str()
-            };
             let pad = 10.0;
             let text_w = (w - pad * 2.0).max(8.0);
+            let (display_label, _) = ellipsize_to_width(label, text_w, |s| {
+                ctx.canvas
+                    .measure_text_styled(s, 12.0, self.font_family, FontStyle::Normal, weight)
+            });
             let baseline_y = y + (Self::PILL_HEIGHT * 0.5) + 12.0 * 0.36;
             canvas.draw_text_styled(
-                Arc::<str>::from(label),
+                Arc::<str>::from(display_label.as_ref()),
                 CupidVec2d::new(x + pad, baseline_y),
                 12.0,
                 text_color,
                 Some(text_w),
-                None,
-                TextOverflowMode::Ellipsis,
+                Some(16.0),
+                TextOverflowMode::Clip,
                 TextHorizontalAlign::Center,
                 self.font_family,
                 FontStyle::Normal,
@@ -489,6 +732,7 @@ impl TabBarElement {
                 true,
             );
         }
+        full_text_w
     }
 }
 
@@ -502,12 +746,35 @@ impl EventElement for TabBarElement {
     }
 
     fn on_event(&self, event: &ElementEvent) -> EventResult {
+        match event {
+            ElementEvent::FocusLost => {
+                self.set_hovered_tooltip(None);
+                return EventResult::ignored();
+            }
+            ElementEvent::PointerMove(info) if self.drag.borrow().is_none() => {
+                let inside = self
+                    .bounds
+                    .get_bounds()
+                    .map(|_| self.bounds.is_inside(info.pos.x, info.pos.y))
+                    .unwrap_or(info.pos.y >= 0.0 && info.pos.y <= self.height);
+                let next = if inside {
+                    self.tooltip_at(info.pos)
+                } else {
+                    None
+                };
+                self.set_hovered_tooltip(next);
+                return EventResult::ignored();
+            }
+            _ => {}
+        }
+
         if !self.show_pill_mode() {
             return EventResult::ignored();
         }
 
         match event {
             ElementEvent::PointerDown(info) => {
+                self.set_hovered_tooltip(None);
                 if self.bounds.get_bounds().is_some()
                     && !self.bounds.is_inside(info.pos.x, info.pos.y)
                 {
@@ -616,6 +883,11 @@ impl Rebuildable for TabBarElement {
         if let Some(prev) = old.option_any().and_then(|a| a.downcast_ref::<Self>()) {
             *self.drag.borrow_mut() = *prev.drag.borrow();
             *self.finished_notified.borrow_mut() = prev.finished_notified.borrow().clone();
+            *self.ellipsized_tabs.borrow_mut() = prev.ellipsized_tabs.borrow().clone();
+            *self.hovered_tooltip.borrow_mut() = prev.hovered_tooltip.borrow().clone();
+            *self.tab_full_widths.borrow_mut() = prev.tab_full_widths.borrow().clone();
+            *self.hover_progress.borrow_mut() = prev.hover_progress.borrow().clone();
+            self.last_hover_tick.set(prev.last_hover_tick.get());
             self.last_width.set(prev.last_width.get());
         }
     }
@@ -629,29 +901,120 @@ impl Element for TabBarElement {
     }
 }
 
+/// Truncates `text` to a single line ending with `…` so its measured width fits within `max_w`.
+/// Returns `(display_text, was_ellipsized)` without allocating when `text` already fits.
+pub(crate) fn ellipsize_to_width<'a>(
+    text: &'a str,
+    max_w: f32,
+    measure: impl Fn(&str) -> f32,
+) -> (std::borrow::Cow<'a, str>, bool) {
+    if text.is_empty() || measure(text) <= max_w + 0.5 {
+        return (std::borrow::Cow::Borrowed(text), false);
+    }
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len();
+    let mut best = 0usize;
+    let mut buf = String::with_capacity(text.len() + 3);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let end = boundaries[mid];
+        buf.clear();
+        buf.push_str(&text[..end]);
+        buf.push('…');
+        if measure(&buf) <= max_w + 0.5 {
+            best = end;
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    buf.clear();
+    buf.push_str(&text[..best]);
+    buf.push('…');
+    (std::borrow::Cow::Owned(buf), true)
+}
+
+/// Computes the target flex factor (`>= 1.0`) for a hovered ellipsized tab so it expands
+/// smoothly in-track to `desired_w` while guaranteeing at least `min_neighbor_w` for each
+/// remaining open tab.
+pub(crate) fn hover_expansion_factor(
+    desired_w: f32,
+    inner_w: f32,
+    open_count: usize,
+    min_neighbor_w: f32,
+) -> f32 {
+    if open_count <= 1 || inner_w <= 0.0 {
+        return 1.0;
+    }
+    let natural_w = inner_w / (open_count as f32);
+    if desired_w <= natural_w + 0.5 {
+        return 1.0;
+    }
+    let other_count = (open_count - 1) as f32;
+    let max_hovered_w = (inner_w - other_count * min_neighbor_w).max(natural_w);
+    let target_w = desired_w.min(max_hovered_w);
+    let remaining_w = (inner_w - target_w).max(1.0);
+    (other_count * (target_w / remaining_w)).max(1.0)
+}
+
 #[inline]
 fn ease_out_cubic(t: f32) -> f32 {
     let clamped = t.clamp(0.0, 1.0);
     1.0 - (1.0 - clamped).powi(3)
 }
 
-/// Computes `(pulse_strength, still_pulsing)` in `0.0..=1.0` for a double-pulse highlight.
-pub(crate) fn tab_pulse_strength(
-    pulse_at: Option<Instant>,
-    now: Instant,
-    duration_secs: f32,
-) -> (f32, bool) {
-    let Some(started_at) = pulse_at else {
-        return (0.0, false);
-    };
-    let elapsed = now.saturating_duration_since(started_at).as_secs_f32();
-    if elapsed >= duration_secs || duration_secs <= 0.0 {
-        return (0.0, false);
+/// Computes the `AnimatedPaint` compositor presentation for the tab bar's entrance transition.
+pub(crate) fn tab_bar_entrance_presentation(progress: f32) -> PaintPresentation {
+    let p = progress.clamp(0.0, 1.0);
+    if p >= 0.999 {
+        return PaintPresentation::IDENTITY_OPAQUE;
     }
-    let p = (elapsed / duration_secs).clamp(0.0, 1.0);
+    let eased = curves::EASE_OUT.transform(p);
+    PaintPresentation {
+        transform: Mat3::translate(0.0, (1.0 - eased) * -2.0),
+        opacity: 0.65 + 0.35 * eased,
+        corner_radius: 0.0,
+        reveal: None,
+    }
+}
+
+/// Computes the `AnimatedPaint` compositor presentation for the double-pulse highlight pill
+/// aligned directly over `tab_rect = Some((x, width))`.
+pub(crate) fn tab_pulse_presentation(
+    progress: f32,
+    tab_rect: Option<(f32, f32)>,
+    child_size: ResolvedSize,
+) -> PaintPresentation {
+    let p = progress.clamp(0.0, 1.0);
+    let Some((x, w)) = tab_rect else {
+        return PaintPresentation {
+            opacity: 0.0,
+            ..PaintPresentation::IDENTITY_OPAQUE
+        };
+    };
+    if p <= 0.0 || p >= 1.0 || w <= 2.0 || child_size.width <= 0.0 || child_size.height <= 0.0 {
+        return PaintPresentation {
+            opacity: 0.0,
+            ..PaintPresentation::IDENTITY_OPAQUE
+        };
+    }
     let wave = (p * 2.0 * std::f32::consts::PI).sin().abs();
-    let decay = 1.0 - p * 0.45;
-    ((wave * decay).clamp(0.0, 1.0), true)
+    let strength = (wave * (1.0 - p * 0.45)).clamp(0.0, 1.0);
+    let pill_h = TabBarElement::PILL_HEIGHT;
+    let pill_y = (40.0 - TabBarElement::TRACK_HEIGHT) * 0.5 + TabBarElement::TRACK_INSET;
+    let scale_x = (w / child_size.width) * (1.0 + strength * 0.012);
+    let scale_y = (pill_h / child_size.height) * (1.0 + strength * 0.08);
+    let scaled_w = child_size.width * scale_x;
+    let scaled_h = child_size.height * scale_y;
+    let tx = x - (scaled_w - w) * 0.5;
+    let ty = pill_y - (scaled_h - pill_h) * 0.5;
+    PaintPresentation {
+        transform: Mat3::translate(tx, ty).mul(&Mat3::scale(scale_x, scale_y)),
+        opacity: (strength * 0.9).clamp(0.0, 1.0),
+        corner_radius: pill_h * 0.5,
+        reveal: None,
+    }
 }
 
 /// Computes `(width_factor, still_animating, finished_closing)` for a tab at `now`.
@@ -782,7 +1145,6 @@ mod tests {
                 animate_open: false,
                 created_at: now,
                 closing_at: None,
-                pulse_at: None,
             },
             TabBarItem {
                 id: 2,
@@ -791,7 +1153,6 @@ mod tests {
                 animate_open: false,
                 created_at: now,
                 closing_at: None,
-                pulse_at: None,
             },
         ];
 
@@ -830,28 +1191,123 @@ mod tests {
     }
 
     #[test]
-    fn pulse_strength_peaks_twice_and_stops_after_duration() {
-        use std::time::Duration;
-
-        let start = Instant::now();
-        assert_eq!(tab_pulse_strength(None, start, 0.72), (0.0, false));
-
-        let (first_peak, active1) =
-            tab_pulse_strength(Some(start), start + Duration::from_millis(180), 0.72);
-        assert!(active1);
-        assert!(first_peak > 0.8, "expected strong first peak, got {first_peak}");
-
-        let (second_peak, active2) =
-            tab_pulse_strength(Some(start), start + Duration::from_millis(540), 0.72);
-        assert!(active2);
-        assert!(
-            second_peak > 0.5 && second_peak < first_peak,
-            "expected decaying second peak, got {second_peak} vs {first_peak}"
+    fn animated_paint_pulse_presentation_peaks_twice_and_hides_at_bounds() {
+        let child = ResolvedSize {
+            width: 100.0,
+            height: 24.0,
+        };
+        assert_eq!(
+            tab_pulse_presentation(0.0, Some((82.0, 200.0)), child).opacity,
+            0.0
         );
+        assert_eq!(
+            tab_pulse_presentation(1.0, Some((82.0, 200.0)), child).opacity,
+            0.0
+        );
+        assert_eq!(tab_pulse_presentation(0.25, None, child).opacity, 0.0);
+
+        let first = tab_pulse_presentation(0.25, Some((82.0, 200.0)), child);
+        let second = tab_pulse_presentation(0.75, Some((82.0, 200.0)), child);
+        assert!(first.opacity > 0.75);
+        assert!(second.opacity > 0.45 && second.opacity < first.opacity);
+        assert!(first.is_finite());
 
         assert_eq!(
-            tab_pulse_strength(Some(start), start + Duration::from_millis(750), 0.72),
-            (0.0, false)
+            tab_bar_entrance_presentation(1.0),
+            PaintPresentation::IDENTITY_OPAQUE
         );
+    }
+
+    #[test]
+    fn hovering_ellipsized_tab_emits_full_title_tooltip_and_clears_on_leave() {
+        use aimer::quiver::winit::dpi::PhysicalPosition;
+        use aimer::quiver::winit::event::{DeviceId, WindowEvent};
+        use aimer::AimerApp;
+
+        let long_title = "very-long-coding-agent-session-title-that-will-definitely-overflow-a-tab-pill-width-in-saltty";
+        let events: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_cb = Rc::clone(&events);
+        let now = Instant::now();
+        let items = vec![
+            TabBarItem {
+                id: 1,
+                title: long_title.to_string(),
+                active: true,
+                animate_open: false,
+                created_at: now,
+                closing_at: None,
+            },
+            TabBarItem {
+                id: 2,
+                title: "~".to_string(),
+                active: false,
+                animate_open: false,
+                created_at: now,
+                closing_at: None,
+            },
+        ];
+
+        let bar = TabBar::new(items, |_| {}, |_, _| {}, |_| {}).on_hover_tooltip(move |tip| {
+            events_cb
+                .borrow_mut()
+                .push(tip.map(|t| t.title));
+        });
+
+        let mut app = AimerApp::start_headless(bar);
+        app.render_frame();
+
+        let dev = DeviceId::dummy();
+        // Hover over tab 0 (long ellipsized title).
+        app.send_window_event(WindowEvent::CursorMoved {
+            device_id: dev,
+            position: PhysicalPosition::new(250.0, 20.0),
+        });
+        app.render_frame();
+        assert_eq!(
+            events.borrow().last().cloned(),
+            Some(Some(long_title.to_string())),
+            "hovering an ellipsized tab should emit its full title"
+        );
+
+        // Move onto tab 1 (short non-ellipsized "~" title) -> clears tooltip.
+        app.send_window_event(WindowEvent::CursorMoved {
+            device_id: dev,
+            position: PhysicalPosition::new(900.0, 20.0),
+        });
+        app.render_frame();
+        assert_eq!(events.borrow().last().cloned(), Some(None));
+    }
+
+    #[test]
+    fn ellipsize_to_width_truncates_utf8_on_char_boundaries_with_ellipsis() {
+        let measure = |s: &str| (s.chars().count() as f32) * 10.0;
+        let (fit, truncated) = ellipsize_to_width("short", 60.0, measure);
+        assert_eq!(fit, "short");
+        assert!(!truncated);
+
+        let (cut, truncated) = ellipsize_to_width("abcdefghij", 50.0, measure);
+        assert_eq!(cut, "abcd…");
+        assert!(truncated);
+
+        let (utf8_cut, truncated) = ellipsize_to_width("构建完成🚀项目", 40.0, measure);
+        assert_eq!(utf8_cut, "构建完…");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn hover_expansion_factor_yields_exact_target_width_without_crushing_neighbors() {
+        // Two tabs in 760px (380px each); hovered tab wants 480px -> neighbor keeps 280px.
+        let factor = hover_expansion_factor(480.0, 760.0, 2, 56.0);
+        let rects = compute_pill_rects(&[factor, 1.0], 0.0, 760.0, 0.0);
+        assert!((rects[0].1 - 480.0).abs() < 1e-2);
+        assert!((rects[1].1 - 280.0).abs() < 1e-2);
+
+        // Huge title wanting 2000px must still leave every neighbor at least 56px.
+        let capped = hover_expansion_factor(2000.0, 760.0, 3, 56.0);
+        let rects = compute_pill_rects(&[capped, 1.0, 1.0], 0.0, 760.0, 0.0);
+        assert!(rects[1].1 >= 55.9 && rects[2].1 >= 55.9);
+
+        // Title that already fits naturally stays at factor 1.0.
+        assert_eq!(hover_expansion_factor(200.0, 760.0, 2, 56.0), 1.0);
     }
 }

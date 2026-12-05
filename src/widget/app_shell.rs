@@ -7,6 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use aimer::time::Instant;
 
+use aimer::animation::{AnimatedPaint, AnimationController, curves};
+use aimer::decoration::{BorderSlice, BorderStyle, BoxBorder, BoxDecoration};
 use aimer::input::TextEditingController;
 use aimer::modal::{Modal, ModalHandle, ModalScope};
 use aimer::provider::{Observation, Provider, ProviderContext, ProviderHandle};
@@ -21,7 +23,9 @@ use super::close_confirm_modal::CloseConfirmModal;
 use super::notifications::{NotificationTarget, shared_notifier};
 use super::palette::TerminalTheme;
 use super::search_bar::SearchBar;
-use super::tab_bar::{TabBar, TabBarItem};
+use super::tab_bar::{
+    TabBar, TabBarItem, tab_bar_entrance_presentation, tab_pulse_presentation,
+};
 use super::terminal_view::TerminalView;
 
 const DEFAULT_FONT_SIZE: f32 = 14.0;
@@ -157,7 +161,6 @@ struct TabEntry {
     animate_open: bool,
     created_at: Instant,
     closing_at: Option<Instant>,
-    pulse_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -252,6 +255,10 @@ struct ShellTabBar {
     window_id: Rc<StdCell<Option<WindowId>>>,
     items: Vec<TabBarItem>,
     theme: TerminalTheme,
+    bar_entrance_controller: AnimationController,
+    pulse_controller: AnimationController,
+    pulse_tab_id: Rc<StdCell<Option<u64>>>,
+    tab_layout_rects: Rc<RefCell<Vec<(u64, f32, f32)>>>,
     on_select: Rc<dyn Fn(u64)>,
     on_notification_select: Rc<dyn Fn(u64)>,
     on_reorder: Rc<dyn Fn(usize, usize)>,
@@ -285,13 +292,14 @@ impl ShellTabBar {
         let needs_notifier = Rc::clone(&notifier);
         let update_notifier = notifier;
 
-        TabBar::new(
+        let tab_bar = TabBar::new(
             items,
             move |tab_id| on_select(tab_id),
             move |from, to| on_reorder(from, to),
             move |tab_id| on_close_finished(tab_id),
         )
         .theme(self.theme.clone())
+        .layout_rects(Rc::clone(&self.tab_layout_rects))
         .needs_update(move || {
             needs_handle.read().has_pending_updates()
                 || needs_notifier.borrow().has_pending_clicks()
@@ -323,7 +331,45 @@ impl ShellTabBar {
                     on_notification_select(tab_id);
                 }
             }
-        })
+        });
+
+        let animated_bar = AnimatedPaint::new(self.bar_entrance_controller.clone(), tab_bar)
+            .effect(tab_bar_entrance_presentation);
+
+        let pulse_pill = Container::new()
+            .width(120)
+            .height(24)
+            .decoration(
+                BoxDecoration::new()
+                    .background_color(Color::Rgba(244, 114, 182, 85))
+                    .border_radius(BorderRadius::all(12.px()))
+                    .border(BoxBorder::all(
+                        BorderSlice::new()
+                            .stroke(2.px())
+                            .color(Color::Rgba(244, 114, 182, 255))
+                            .style(BorderStyle::Solid),
+                    )),
+            )
+            .child(ZeroSizedBox);
+
+        let pulse_tab = Rc::clone(&self.pulse_tab_id);
+        let layout_rects = Rc::clone(&self.tab_layout_rects);
+        let animated_pulse = AnimatedPaint::new(self.pulse_controller.clone(), pulse_pill)
+            .inert()
+            .geometry_effect(move |progress, child_size, _| {
+                let tab_rect = pulse_tab.get().and_then(|id| {
+                    layout_rects
+                        .borrow()
+                        .iter()
+                        .find(|(tid, _, _)| *tid == id)
+                        .map(|&(_, x, w)| (x, w))
+                });
+                tab_pulse_presentation(progress, tab_rect, child_size)
+            });
+
+        SizedBox::new().height(40.0).child(
+            Stack::new().children([animated_bar.boxed(), animated_pulse.boxed()]),
+        )
     }
 }
 
@@ -381,6 +427,10 @@ struct SalttyShellState {
     tabs: Vec<TabEntry>,
     title_store: ProviderHandle<TabTitleStore>,
     _title_observer: Observation,
+    bar_entrance_controller: AnimationController,
+    pulse_controller: AnimationController,
+    pulse_tab_id: Rc<StdCell<Option<u64>>>,
+    tab_layout_rects: Rc<RefCell<Vec<(u64, f32, f32)>>>,
     active_index: usize,
     next_id: u64,
     next_close_request_id: u64,
@@ -412,7 +462,6 @@ impl SalttyShellState {
             animate_open,
             created_at: Instant::now(),
             closing_at: None,
-            pulse_at: None,
         }
     }
 
@@ -659,6 +708,9 @@ impl State<SalttyShell> for SalttyShellState {
         let title_observer = title_store.observe(|snapshot| {
             sync_menu_titles_if_changed(&snapshot.open_titles());
         });
+        let bar_entrance_controller = AnimationController::with_millis(180, curves::EASE_OUT);
+        bar_entrance_controller.set_value(1.0);
+        let pulse_controller = AnimationController::with_millis(720, curves::LINEAR);
         let mut state = Self {
             default_rows: widget.default_rows,
             default_cols: widget.default_cols,
@@ -667,6 +719,10 @@ impl State<SalttyShell> for SalttyShellState {
             tabs: Vec::new(),
             title_store,
             _title_observer: title_observer,
+            bar_entrance_controller,
+            pulse_controller,
+            pulse_tab_id: Rc::new(StdCell::new(None)),
+            tab_layout_rects: Rc::new(RefCell::new(Vec::new())),
             active_index: 0,
             next_id: 1,
             next_close_request_id: 1,
@@ -689,7 +745,6 @@ impl State<SalttyShell> for SalttyShellState {
                 animate_open: false,
                 created_at: Instant::now(),
                 closing_at: None,
-                pulse_at: None,
             });
         } else {
             let first = state.spawn_tab(false);
@@ -766,7 +821,6 @@ impl State<SalttyShell> for SalttyShellState {
                 animate_open: t.animate_open,
                 created_at: t.created_at,
                 closing_at: t.closing_at,
-                pulse_at: t.pulse_at,
             })
             .collect();
 
@@ -774,6 +828,10 @@ impl State<SalttyShell> for SalttyShellState {
             window_id: Rc::clone(&this.window_id),
             items: tab_items,
             theme: theme.clone(),
+            bar_entrance_controller: this.bar_entrance_controller.clone(),
+            pulse_controller: this.pulse_controller.clone(),
+            pulse_tab_id: Rc::clone(&this.pulse_tab_id),
+            tab_layout_rects: Rc::clone(&this.tab_layout_rects),
             on_select: Rc::new(move |tab_id| {
                 this.set_state(move |state| {
                     if let Some(idx) = state
@@ -793,7 +851,9 @@ impl State<SalttyShell> for SalttyShellState {
                         .position(|t| t.id == tab_id && t.closing_at.is_none())
                     {
                         state.active_index = idx;
-                        state.tabs[idx].pulse_at = Some(Instant::now());
+                        state.pulse_tab_id.set(Some(tab_id));
+                        state.pulse_controller.reset();
+                        state.pulse_controller.forward_from_first_tick();
                     }
                 });
             }),
@@ -1004,9 +1064,14 @@ fn handle_shell_command(this: StateView<SalttyShellState>, cmd: ShellCommand) {
         }
         ShellCommand::NewTab => {
             this.set_state(|state| {
+                let was_single = state.tabs.iter().filter(|t| t.closing_at.is_none()).count() <= 1;
                 let tab = state.spawn_tab(true);
                 state.tabs.push(tab);
                 state.active_index = state.tabs.len() - 1;
+                if was_single {
+                    state.bar_entrance_controller.reset();
+                    state.bar_entrance_controller.forward_from_first_tick();
+                }
                 state.sync_title_store_structure();
             });
         }
