@@ -36,6 +36,7 @@ use super::scroll::{
     ScrollMode, ScrollSettings, ScrollSnap, SnapStep, accumulate_scroll_lines, apply_smooth_scroll,
     scrollbar_thumb_y,
 };
+use super::tui_scroll::TuiScrollAnim;
 
 /// Embeddable terminal widget for standalone Saltty and Refractor.
 #[derive(Clone)]
@@ -253,6 +254,8 @@ struct TerminalViewElement {
     scroll_sub_px: StdCell<f32>,
     last_painted_scroll_sub_px: StdCell<f32>,
     scroll_snap: StdCell<ScrollSnap>,
+    tui_scroll: RefCell<TuiScrollAnim>,
+    last_painted_tui_slide_px: StdCell<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +327,8 @@ impl TerminalViewElement {
             scroll_sub_px: StdCell::new(0.0),
             last_painted_scroll_sub_px: StdCell::new(0.0),
             scroll_snap: StdCell::new(ScrollSnap::new()),
+            tui_scroll: RefCell::new(TuiScrollAnim::new()),
+            last_painted_tui_slide_px: StdCell::new(0.0),
         }
     }
 
@@ -542,6 +547,23 @@ impl TerminalViewElement {
         self.blink_visible.set(visible);
     }
 
+    fn tick_tui_scroll(&self, cell_h: f32) {
+        if self.scroll_settings.mode != ScrollMode::Smooth {
+            self.tui_scroll.borrow_mut().reset();
+            return;
+        }
+        let now = Instant::now();
+        let gen_now = self.session.generation();
+        let mut anim = self.tui_scroll.borrow_mut();
+        self.session.with_terminal(|term| {
+            anim.observe(term, gen_now, cell_h, now);
+        });
+        anim.advance(now);
+        if anim.is_sliding() || anim.is_holding() {
+            aimer::events::window::request_animation_frame();
+        }
+    }
+
     fn drain_host_events(&self) {
         let events = self.session.with_terminal_mut(|t| t.take_events());
         for ev in events {
@@ -591,6 +613,7 @@ impl Drawable for TerminalViewElement {
         let (cell_w, cell_h, _) = self.resolve_cell_metrics(ctx);
         self.sync_grid_size(logical_w, logical_h, cell_w, cell_h);
         self.tick_scroll_snap(cell_h);
+        self.tick_tui_scroll(cell_h);
         self.drain_host_events();
 
         if !self.session.is_running() && !self.exit_notified.replace(true) {
@@ -627,6 +650,8 @@ impl Drawable for TerminalViewElement {
             || self.blink_visible.get() != self.last_painted_cursor_vis.get()
             || self.drop_hovered != self.last_painted_drop_hovered.get()
             || (self.scroll_sub_px.get() - self.last_painted_scroll_sub_px.get()).abs() > 1e-4
+            || self.tui_scroll.borrow().is_sliding()
+            || self.last_painted_tui_slide_px.get() != 0.0
     }
 
     fn paint(&self, ctx: &BuildContext) {
@@ -652,6 +677,7 @@ impl Drawable for TerminalViewElement {
         let mut run_text = String::with_capacity(128);
 
         let gen_now = self.session.generation();
+        let mut painted_gen = gen_now;
         self.session.with_terminal_mut(|term| {
             // Optional title label next to macOS traffic lights in standalone mode.
             if self.show_title_in_inset && self.padding_top >= 28.0 {
@@ -828,14 +854,86 @@ impl Drawable for TerminalViewElement {
                 }
             }
 
+            // Smooth alternate-screen apps are painted from the animator's last complete frame,
+            // so output still arriving cannot tear what is on screen.
+            let mut tui_anim = self.tui_scroll.borrow_mut();
+            let smooth_tui =
+                self.scroll_settings.mode == ScrollMode::Smooth && term.modes().alt_screen;
+            if smooth_tui {
+                tui_anim.advance(Instant::now());
+            }
+            let frame = if smooth_tui { tui_anim.frame(rows, cols) } else { None };
+            if frame.is_some() && tui_anim.generation() != gen_now {
+                painted_gen = tui_anim.generation();
+                aimer::events::window::request_animation_frame();
+            }
+            let slide = if frame.is_some() { tui_anim.slide() } else { None };
+            self.last_painted_tui_slide_px
+                .set(slide.as_ref().map_or(0.0, |view| view.offset_px));
+            // Rows a full-width slide repaints in full need no unshifted pass.
+            let covered = slide
+                .as_ref()
+                .filter(|view| view.band.left_col == 0 && view.band.right_col + 1 >= cols)
+                .map(|view| view.band.top_row..=view.band.bottom_row);
+
             for r in 0..rows {
-                let Some(row) = term.visible_row(r) else {
+                if covered.as_ref().is_some_and(|band| band.contains(&r)) {
+                    continue;
+                }
+                let Some(row) = frame.and_then(|f| f.get(r)).or_else(|| term.visible_row(r)) else {
                     continue;
                 };
                 let abs_row = term.visible_to_abs_row(r);
                 let y = origin_y + (r as f32) * cell_h + sub_px;
                 paint_row(row, abs_row, y);
             }
+
+            if let Some(view) = slide {
+                let band = view.band;
+                let slide_px = view.offset_px;
+                let band_y = origin_y + (band.top_row as f32) * cell_h;
+                let band_h = (band.height() as f32) * cell_h;
+                let (clip_x, clip_w) = if covered.is_some() {
+                    (0.0, logical_w)
+                } else {
+                    (
+                        origin_x + (band.left_col as f32) * cell_w,
+                        ((band.right_col - band.left_col + 1) as f32) * cell_w,
+                    )
+                };
+                let clip_rect = Rect::new(clip_x, band_y, clip_w, band_h);
+                canvas.push_clip(clip_rect, [0.0; 4]);
+                canvas.fill_rect(clip_rect, self.theme.background);
+                for index in view.strip_range(cell_h) {
+                    let Some(row) = view.strip_row(index) else {
+                        continue;
+                    };
+                    let abs_row = usize::try_from(index)
+                        .ok()
+                        .filter(|&r| (band.top_row..=band.bottom_row).contains(&r))
+                        .map_or(usize::MAX, |r| term.visible_to_abs_row(r));
+                    let y = origin_y + (index as f32) * cell_h + slide_px;
+                    paint_row(row, abs_row, y);
+                }
+                canvas.pop_clip();
+
+                // Re-paint stationary floating overlays (e.g. pills/popups sitting on top
+                // of the scrolling panel) at their exact unshifted positions.
+                for span in view.stationary_spans {
+                    let Some(row) = frame.and_then(|f| f.get(span.row)) else {
+                        continue;
+                    };
+                    let sy = origin_y + (span.row as f32) * cell_h;
+                    let sx = origin_x + (span.start_col as f32) * cell_w;
+                    let sw = ((span.end_col - span.start_col + 1) as f32) * cell_w;
+                    let span_rect = Rect::new(sx, sy, sw, cell_h);
+                    canvas.push_clip(span_rect, [0.0; 4]);
+                    canvas.fill_rect(span_rect, self.theme.background);
+                    paint_row(row, term.visible_to_abs_row(span.row), sy);
+                    canvas.pop_clip();
+                }
+            }
+            drop(tui_anim);
 
             // Draw cursor when on live viewport and cursor is visible (respecting blink while focused).
             let cursor_blink_on = !focused || self.blink_visible.get();
@@ -919,7 +1017,7 @@ impl Drawable for TerminalViewElement {
             );
         }
 
-        self.last_painted_gen.set(gen_now);
+        self.last_painted_gen.set(painted_gen);
         self.last_painted_focused.set(focused);
         self.last_painted_sel_ver.set(self.selection_ver.get());
         self.last_painted_font_ver.set(self.font_ver.get());
@@ -1203,9 +1301,13 @@ impl EventElement for TerminalViewElement {
                 let cell_h = self.cell_metrics.get().1.max(12.0);
                 let scaled_delta_y = delta.y * ScrollSettings::clamp_speed(self.scroll_settings.speed);
                 let mods = convert_modifiers(AimerModifiers::current());
-                let mouse_reporting = self
-                    .session
-                    .with_terminal(|term| term.modes().mouse_mode != MouseMode::None && !mods.shift);
+                let (mouse_reporting, alt_scroll) = self.session.with_terminal(|term| {
+                    let modes = term.modes();
+                    (
+                        modes.mouse_mode != MouseMode::None && !mods.shift,
+                        modes.alt_screen && modes.alternate_scroll,
+                    )
+                });
 
                 note_scroll_used();
                 if mouse_reporting {
@@ -1220,7 +1322,7 @@ impl EventElement for TerminalViewElement {
                                 MouseButton::WheelDown
                             };
                             let cursor = term.cursor();
-                            let count = lines.unsigned_abs().min(10);
+                            let count = lines.unsigned_abs().min(3);
                             let mut buf = Vec::new();
                             for _ in 0..count {
                                 if let Some(b) = encode_mouse(
@@ -1243,6 +1345,24 @@ impl EventElement for TerminalViewElement {
                     return EventResult::consumed();
                 }
 
+                if alt_scroll {
+                    let mut rem = self.scroll_remainder_px.get();
+                    let lines = accumulate_scroll_lines(&mut rem, scaled_delta_y, cell_h);
+                    self.scroll_remainder_px.set(rem);
+                    if lines != 0 {
+                        let key = if lines > 0 {
+                            TermKey::Up
+                        } else {
+                            TermKey::Down
+                        };
+                        let count = lines.unsigned_abs().min(3);
+                        for _ in 0..count {
+                            let _ = self.session.send_key(key, Modifiers::default());
+                        }
+                    }
+                    return EventResult::consumed();
+                }
+
                 match self.scroll_settings.mode {
                     ScrollMode::Smooth => {
                         let cur_sub = self.scroll_sub_px.get();
@@ -1250,8 +1370,13 @@ impl EventElement for TerminalViewElement {
                         self.session.with_terminal_mut(|term| {
                             let sb_len = term.scrollback_len();
                             let cur_vp = term.viewport_offset();
-                            let (next_vp, next_sub) =
-                                apply_smooth_scroll(cur_vp, cur_sub, scaled_delta_y, cell_h, sb_len);
+                            let (next_vp, next_sub) = apply_smooth_scroll(
+                                cur_vp,
+                                cur_sub,
+                                scaled_delta_y,
+                                cell_h,
+                                sb_len,
+                            );
                             if next_vp != cur_vp {
                                 term.scroll_viewport(next_vp as isize - cur_vp as isize);
                                 changed = true;
@@ -1499,6 +1624,17 @@ impl Rebuildable for TerminalViewElement {
             self.scroll_snap.set(prev_snap);
             self.last_painted_scroll_sub_px
                 .set(prev.last_painted_scroll_sub_px.get());
+            if self.scroll_settings.mode == ScrollMode::Smooth && !font_changed {
+                std::mem::swap(
+                    &mut *self.tui_scroll.borrow_mut(),
+                    &mut *prev.tui_scroll.borrow_mut(),
+                );
+                self.last_painted_tui_slide_px
+                    .set(prev.last_painted_tui_slide_px.get());
+            } else {
+                self.tui_scroll.borrow_mut().reset();
+                self.last_painted_tui_slide_px.set(0.0);
+            }
             self.focused.set(prev.focused.get());
         }
     }
@@ -1707,6 +1843,41 @@ mod tests {
         assert!(res2.is_consumed() && res2.needs_redraw());
         assert_eq!(elem.scroll_sub_px.get(), 0.0);
         assert_eq!(session.with_terminal(|t| t.viewport_offset()), 1);
+    }
+
+    #[test]
+    fn alt_screen_scroll_sends_arrow_keys_when_mode_1007_enabled() {
+        let (session, written) = TerminalSession::for_test_capture(6, 30);
+        session.with_terminal_mut(|t| t.feed(b"\x1b[?1049h"));
+
+        let elem = TerminalViewElement::from_widget(TerminalView::new(Arc::clone(&session)));
+        elem.cell_metrics.set((10.0, 20.0, 16.0));
+
+        // Scroll up 1 line -> sends Up arrow (\x1b[A); scroll down 1 line -> sends Down arrow (\x1b[B).
+        let _ = elem.on_event(&ElementEvent::Scroll {
+            delta: Vec2d { x: 0.0, y: 20.0 },
+            phase: aimer::events::element::TouchPhase::Moved,
+            kind: aimer::events::element::ScrollDeltaKind::Pixel,
+            is_direct_manipulation: false,
+        });
+        let _ = elem.on_event(&ElementEvent::Scroll {
+            delta: Vec2d { x: 0.0, y: -20.0 },
+            phase: aimer::events::element::TouchPhase::Moved,
+            kind: aimer::events::element::ScrollDeltaKind::Pixel,
+            is_direct_manipulation: false,
+        });
+        assert_eq!(&*written.lock().expect("lock"), b"\x1b[A\x1b[B");
+
+        // Disabling ?1007l stops arrow-key translation.
+        written.lock().expect("lock").clear();
+        session.with_terminal_mut(|t| t.feed(b"\x1b[?1007l"));
+        let _ = elem.on_event(&ElementEvent::Scroll {
+            delta: Vec2d { x: 0.0, y: 20.0 },
+            phase: aimer::events::element::TouchPhase::Moved,
+            kind: aimer::events::element::ScrollDeltaKind::Pixel,
+            is_direct_manipulation: false,
+        });
+        assert!(written.lock().expect("lock").is_empty());
     }
 
     #[test]

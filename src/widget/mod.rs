@@ -9,6 +9,8 @@ pub mod search_bar;
 pub mod settings_modal;
 pub mod tab_bar;
 pub mod terminal_view;
+pub(crate) mod tui_scroll;
+pub(crate) mod tui_shift;
 
 pub use app_shell::SalttyShell;
 pub use close_confirm_modal::CloseConfirmModal;

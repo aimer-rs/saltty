@@ -137,7 +137,7 @@ pub(crate) enum SnapStep {
     Idle,
     /// Waiting for the scroll gesture to settle before snapping.
     Waiting,
-    /// Advanced the snap animation to `(vp_offset, sub_row_px)`.
+    /// Advanced the smooth follower or snap animation to `(vp_offset, sub_row_px)`.
     Updated {
         vp_offset: usize,
         sub_row_px: f32,
@@ -150,12 +150,13 @@ pub(crate) enum SnapStep {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ScrollSnap {
     last_scroll_at: Option<Instant>,
+    /// Active snap animation `(start_time, start_total_px, target_total_px)`.
     anim: Option<(Instant, f32, f32)>,
 }
 
 impl ScrollSnap {
     /// Quiet period after the last scroll event before snapping begins.
-    pub(crate) const SETTLE_DELAY: Duration = Duration::from_millis(90);
+    pub(crate) const SETTLE_DELAY: Duration = Duration::from_millis(140);
     /// Duration of the ease-out snap to the nearest cell row boundary.
     pub(crate) const SNAP_DURATION: Duration = Duration::from_millis(120);
 

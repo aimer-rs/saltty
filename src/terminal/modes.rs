@@ -61,6 +61,9 @@ pub struct TermModes {
     pub insert_mode: bool,
     /// Whether the alternate screen buffer (`?47`, `?1047`, `?1049`) is active.
     pub alt_screen: bool,
+    /// Alternate scroll mode (`?1007`): translate wheel events into Up/Down keys on alt screen
+    /// when mouse reporting is off (enabled by default like xterm/iTerm2/Ghostty).
+    pub alternate_scroll: bool,
     /// Mouse event tracking level.
     pub mouse_mode: MouseMode,
     /// Mouse coordinate wire encoding.
@@ -84,6 +87,7 @@ impl Default for TermModes {
             linefeed_new_line: false,
             insert_mode: false,
             alt_screen: false,
+            alternate_scroll: true,
             mouse_mode: MouseMode::None,
             mouse_encoding: MouseEncoding::Default,
             kitty_keyboard_flags: 0,

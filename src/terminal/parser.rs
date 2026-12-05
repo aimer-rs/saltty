@@ -288,6 +288,7 @@ impl TerminalState {
                     MouseEncoding::Default
                 };
             }
+            1007 => self.modes.alternate_scroll = enabled,
             1047 => {
                 if enabled {
                     self.enter_alt_screen(false, true);
