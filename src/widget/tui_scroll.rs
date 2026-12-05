@@ -124,7 +124,7 @@ pub(crate) struct TuiScrollAnim {
 impl TuiScrollAnim {
     /// Critically damped spring angular frequency (rad/s): zero overshoot, continuous velocity
     /// across consecutive scroll ticks.
-    const SPRING_OMEGA: f32 = 28.0;
+    const SPRING_OMEGA: f32 = 36.0;
     /// Lag, in rows, at which the spring is twice as stiff. A flick then catches up instead of
     /// falling more than a screen behind, which no strip of rows could fill.
     const CATCH_UP_ROWS: f32 = 8.0;
@@ -1408,6 +1408,23 @@ mod tests {
         editor.show(10, None, &(bar(0, "tabs") + &bar(1, "+ added line")));
 
         assert_eq!(editor.slide().band.top_row, 1);
+    }
+
+    #[test]
+    fn a_one_line_step_is_all_but_done_within_110_ms() {
+        let now = Instant::now();
+        let mut slide = ActiveSlide {
+            band: DetectedShift { top_row: 0, bottom_row: 7, left_col: 0, right_col: 19, shift: 1 },
+            offset_px: -20.0,
+            velocity_px: 0.0,
+            last_tick_at: now,
+            cell_h: 20.0,
+        };
+        // Frames of a 120 Hz display.
+        for frame in 1..=13 {
+            step_spring(&mut slide, now + Duration::from_micros(8_333 * frame));
+        }
+        assert!(slide.offset_px.abs() <= 2.0, "still {} px away", slide.offset_px);
     }
 }
 
