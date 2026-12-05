@@ -7,6 +7,7 @@ pub mod cell;
 pub mod grid;
 pub mod input;
 pub mod modes;
+mod notify;
 mod parser;
 pub mod search;
 pub mod selection;
@@ -18,7 +19,11 @@ pub use input::{
     MouseButton, TermKey,
 };
 pub use modes::{CursorShape, MouseEncoding, MouseMode, TermModes};
-pub use parser::{TerminalEvent, TerminalNotification};
+pub use notify::{
+    AttentionRequest, Progress, ProgressState, TerminalNotification, TerminalSignal,
+    activation_report, alive_report, close_report,
+};
+pub use parser::TerminalEvent;
 pub use search::{SearchMatch, url_at_col};
 pub use selection::{GridPos, Selection, SelectionMode, word_bounds_at};
 
@@ -98,11 +103,17 @@ impl Terminal {
         self.state.title_version
     }
 
-    /// Monotonically increasing counter bumped whenever a desktop notification is emitted
-    /// via OSC 9, OSC 777, or OSC 99.
+    /// Monotonically increasing counter bumped whenever a [`TerminalSignal`] is queued
+    /// or the [progress](Self::progress) changes.
     #[inline]
-    pub fn notification_version(&self) -> u64 {
-        self.state.notification_version
+    pub fn signal_version(&self) -> u64 {
+        self.state.notify.version()
+    }
+
+    /// The progress the running program reports with `OSC 9 ; 4`, if any.
+    #[inline]
+    pub fn progress(&self) -> Option<Progress> {
+        self.state.notify.progress()
     }
 
     /// Current working directory reported via OSC 7, if any.
@@ -251,9 +262,9 @@ impl Terminal {
         std::mem::take(&mut self.state.events)
     }
 
-    /// Drains any pending desktop notifications emitted via OSC 9, OSC 777, or OSC 99.
-    pub fn take_notifications(&mut self) -> Vec<TerminalNotification> {
-        std::mem::take(&mut self.state.notifications)
+    /// Drains the notifications, bells and attention requests waiting for the host.
+    pub fn take_signals(&mut self) -> Vec<TerminalSignal> {
+        self.state.notify.take_signals()
     }
 }
 
@@ -428,54 +439,66 @@ mod tests {
     #[test]
     fn osc_9_777_and_99_desktop_notifications() {
         let mut term = Terminal::new(3, 20);
-        assert_eq!(term.notification_version(), 0);
+        assert_eq!(term.signal_version(), 0);
 
         // OSC 9;4 is a progress bar update, not a desktop notification.
         term.feed(b"\x1b]9;4;1;50\x07");
-        assert_eq!(term.notification_version(), 0);
-        assert!(term.take_notifications().is_empty());
+        assert!(term.take_signals().is_empty());
+        let start = term.signal_version();
 
         // OSC 9 simple notification (preserving embedded semicolons).
         term.feed(b"\x1b]9;Build done; 0 errors\x07");
-        assert_eq!(term.notification_version(), 1);
+        assert_eq!(term.signal_version(), start + 1);
 
         // OSC 777;notify;<title>;<body>
         term.feed("\x1b]777;notify;Claude Code;Finished editing 🚀\x07".as_bytes());
-        assert_eq!(term.notification_version(), 2);
+        assert_eq!(term.signal_version(), start + 2);
 
         // OSC 99 single-chunk default (title only)
         term.feed(b"\x1b]99;;Ping from Kitty\x1b\\");
-        assert_eq!(term.notification_version(), 3);
+        assert_eq!(term.signal_version(), start + 3);
 
         // OSC 99 multi-chunk (d=0 title, then d=1 base64 body "hello" = "aGVsbG8=")
         term.feed(b"\x1b]99;i=job1:d=0:p=title;Codex\x1b\\");
-        assert_eq!(term.notification_version(), 3);
+        assert_eq!(term.signal_version(), start + 3);
         term.feed(b"\x1b]99;i=job1:d=1:p=body:e=1;aGVsbG8=\x1b\\");
-        assert_eq!(term.notification_version(), 4);
+        assert_eq!(term.signal_version(), start + 4);
 
-        let notifications = term.take_notifications();
+        let notifications: Vec<TerminalNotification> = term
+            .take_signals()
+            .into_iter()
+            .filter_map(|signal| match signal {
+                TerminalSignal::Notify(notification) => Some(notification),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
             notifications,
             vec![
                 TerminalNotification {
                     title: None,
                     body: "Build done; 0 errors".to_string(),
+                    ..TerminalNotification::default()
                 },
                 TerminalNotification {
                     title: Some("Claude Code".to_string()),
                     body: "Finished editing 🚀".to_string(),
+                    ..TerminalNotification::default()
                 },
                 TerminalNotification {
                     title: Some("Ping from Kitty".to_string()),
                     body: String::new(),
+                    ..TerminalNotification::default()
                 },
                 TerminalNotification {
                     title: Some("Codex".to_string()),
                     body: "hello".to_string(),
+                    id: Some("job1".to_string()),
+                    ..TerminalNotification::default()
                 },
             ]
         );
-        assert!(term.take_notifications().is_empty());
+        assert!(term.take_signals().is_empty());
     }
 
     #[test]

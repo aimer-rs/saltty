@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::terminal::{
-    Modifiers, TermKey, Terminal, TerminalNotification, encode_key, encode_paste,
+    Modifiers, TermKey, Terminal, TerminalSignal, encode_key, encode_paste,
 };
 
 /// Configuration for spawning a PTY shell session.
@@ -103,7 +103,7 @@ pub struct TerminalSession {
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     title_version: Arc<AtomicU64>,
-    notification_version: Arc<AtomicU64>,
+    signal_version: Arc<AtomicU64>,
     _reader_thread: Option<JoinHandle<()>>,
 }
 
@@ -132,6 +132,9 @@ impl TerminalSession {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // Replaces what was inherited from a terminal Saltty was launched from.
+        cmd.env("TERM_PROGRAM", "saltty");
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         // macOS/desktop app bundles often launch without `LANG`/`LC_CTYPE`, causing shells and
         // tools like `ls` to fall back to the ASCII `C` locale and print `??` for UTF-8 text.
         #[cfg(not(windows))]
@@ -178,14 +181,14 @@ impl TerminalSession {
         let running = Arc::new(AtomicBool::new(true));
         let generation = Arc::new(AtomicU64::new(1));
         let title_version = Arc::new(AtomicU64::new(0));
-        let notification_version = Arc::new(AtomicU64::new(0));
+        let signal_version = Arc::new(AtomicU64::new(0));
 
         let term_bg = Arc::clone(&terminal);
         let ctrl_bg = Arc::clone(&control);
         let running_bg = Arc::clone(&running);
         let gen_bg = Arc::clone(&generation);
         let title_ver_bg = Arc::clone(&title_version);
-        let notif_ver_bg = Arc::clone(&notification_version);
+        let signal_ver_bg = Arc::clone(&signal_version);
 
         let reader_thread = thread::Builder::new()
             .name("saltty-pty-reader".to_string())
@@ -195,7 +198,7 @@ impl TerminalSession {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let (replies, title_ver, notif_ver) = {
+                            let (replies, title_ver, signal_ver) = {
                                 let mut term = term_bg
                                     .lock()
                                     .expect("terminal mutex poisoned in PTY reader");
@@ -203,7 +206,7 @@ impl TerminalSession {
                                 (
                                     term.take_replies(),
                                     term.title_version(),
-                                    term.notification_version(),
+                                    term.signal_version(),
                                 )
                             };
                             if !replies.is_empty() {
@@ -213,7 +216,7 @@ impl TerminalSession {
                                 }
                             }
                             title_ver_bg.store(title_ver, Ordering::Release);
-                            notif_ver_bg.store(notif_ver, Ordering::Release);
+                            signal_ver_bg.store(signal_ver, Ordering::Release);
                             gen_bg.fetch_add(1, Ordering::Release);
                             if let Some(cb) = &on_update {
                                 cb();
@@ -239,7 +242,7 @@ impl TerminalSession {
             running,
             generation,
             title_version,
-            notification_version,
+            signal_version,
             _reader_thread: Some(reader_thread),
         })
     }
@@ -323,16 +326,16 @@ impl TerminalSession {
         self.title_version.load(Ordering::Acquire)
     }
 
-    /// Monotonically increasing counter bumped whenever a desktop notification is emitted
-    /// via OSC 9, OSC 777, or OSC 99.
+    /// Monotonically increasing counter bumped whenever a [`TerminalSignal`] is queued
+    /// or the progress changes.
     #[inline]
-    pub fn notification_version(&self) -> u64 {
-        self.notification_version.load(Ordering::Acquire)
+    pub fn signal_version(&self) -> u64 {
+        self.signal_version.load(Ordering::Acquire)
     }
 
-    /// Drains any pending desktop notifications emitted by the terminal stream.
-    pub fn take_notifications(&self) -> Vec<TerminalNotification> {
-        self.with_terminal_mut(|t| t.take_notifications())
+    /// Drains the notifications, bells and attention requests waiting for the host.
+    pub fn take_signals(&self) -> Vec<TerminalSignal> {
+        self.with_terminal_mut(|t| t.take_signals())
     }
 
     /// Bumps the generation counter so attached widgets know to repaint.
@@ -353,8 +356,8 @@ impl TerminalSession {
         let result = f(&mut term);
         self.title_version
             .store(term.title_version(), Ordering::Release);
-        self.notification_version
-            .store(term.notification_version(), Ordering::Release);
+        self.signal_version
+            .store(term.signal_version(), Ordering::Release);
         result
     }
 
@@ -432,7 +435,7 @@ impl TerminalSession {
             running: Arc::new(AtomicBool::new(true)),
             generation: Arc::new(AtomicU64::new(0)),
             title_version: Arc::new(AtomicU64::new(0)),
-            notification_version: Arc::new(AtomicU64::new(0)),
+            signal_version: Arc::new(AtomicU64::new(0)),
             _reader_thread: None,
         });
         (session, captured)
@@ -546,6 +549,32 @@ mod tests {
         assert_eq!(first_line, "hello saltty");
         assert!(!session.has_running_foreground_process());
         assert_eq!(session.foreground_process_name(), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_child_is_told_it_runs_in_saltty_unless_the_config_says_otherwise() {
+        let first_line = |env: Vec<(String, String)>| {
+            let mut cfg = PtyConfig::new(4, 60);
+            cfg.program = Some("/bin/sh".to_string());
+            cfg.args = vec![
+                "-c".to_string(),
+                "printf '%s %s' \"$TERM_PROGRAM\" \"$TERM_PROGRAM_VERSION\"".to_string(),
+            ];
+            cfg.env = env;
+            let session = TerminalSession::spawn(cfg, None).expect("spawn /bin/sh");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while session.is_running() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            session.with_terminal(|t| t.screen_row(0).expect("row 0").text_trimmed())
+        };
+
+        assert_eq!(first_line(Vec::new()), format!("saltty {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            first_line(vec![("TERM_PROGRAM".to_string(), "host".to_string())]),
+            format!("host {}", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]

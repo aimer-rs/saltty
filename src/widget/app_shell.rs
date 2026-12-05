@@ -7,27 +7,25 @@ use std::rc::Rc;
 use std::sync::Arc;
 use aimer::time::Instant;
 
-use aimer::animation::{AnimatedPaint, AnimationController, curves};
-use aimer::decoration::{BorderSlice, BorderStyle, BoxBorder, BoxDecoration};
+use aimer::animation::{AnimationController, curves};
 use aimer::input::TextEditingController;
 use aimer::modal::{Modal, ModalHandle, ModalScope};
-use aimer::provider::{Observation, Provider, ProviderContext, ProviderHandle};
+use aimer::provider::{Observation, Provider, ProviderHandle};
+use aimer::quit_request::{self, QuitRequestSubscription};
 use aimer::shortcut::menu::{AppMenu, Menu, set_app_menu};
 use aimer::style::*;
 use aimer::*;
 
 use crate::pty::{PtyConfig, TerminalSession};
-use crate::terminal::{SearchMatch, TerminalNotification, format_dropped_paths};
+use crate::terminal::{SearchMatch, format_dropped_paths};
 
 use super::close_confirm_modal::CloseConfirmModal;
-use super::notifications::{NotificationTarget, shared_notifier};
 use super::palette::TerminalTheme;
 use super::scroll::ScrollSettings;
 use super::search_bar::SearchBar;
 use super::settings_modal::SettingsModal;
-use super::tab_bar::{
-    TabBar, TabBarItem, tab_bar_entrance_presentation, tab_pulse_presentation,
-};
+use super::shell_tab_bar::{ShellTabBar, TabTitleEntry, TabTitleStore};
+use super::tab_bar::TabBarItem;
 use super::terminal_view::TerminalView;
 
 const DEFAULT_FONT_SIZE: f32 = 14.0;
@@ -170,216 +168,6 @@ struct TabEntry {
     closing_at: Option<Instant>,
 }
 
-#[derive(Clone)]
-struct TabTitleEntry {
-    id: u64,
-    title: String,
-    session: Arc<TerminalSession>,
-    synced_title_version: u64,
-    synced_notification_version: u64,
-    closing: bool,
-}
-
-/// Window-scoped provider state storing live titles and notification sync state for all tabs
-/// (selected and background).
-///
-/// Updating this store rebuilds only the subscribed [`ShellTabBar`] and notifies the native menu
-/// observer without rebuilding `SalttyShell` or the active `TerminalView`.
-#[derive(Clone, Default)]
-struct TabTitleStore {
-    entries: Vec<TabTitleEntry>,
-}
-
-impl TabTitleStore {
-    fn title_for(&self, tab_id: u64) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|e| e.id == tab_id)
-            .map(|e| e.title.as_str())
-    }
-
-    /// Lock-free check for whether any open tab has a newer OSC title or pending notification.
-    fn has_pending_updates(&self) -> bool {
-        self.entries.iter().any(|e| {
-            !e.closing
-                && (e.session.title_version() != e.synced_title_version
-                    || e.session.notification_version() != e.synced_notification_version)
-        })
-    }
-
-    /// Synchronizes cached titles from every open tab's terminal session.
-    fn sync_titles(&mut self) -> bool {
-        let mut changed = false;
-        for entry in &mut self.entries {
-            if entry.closing {
-                continue;
-            }
-            let ver = entry.session.title_version();
-            if ver != entry.synced_title_version {
-                let title = entry.session.with_terminal(|t| t.title().to_string());
-                entry.synced_title_version = ver;
-                if entry.title != title {
-                    entry.title = title;
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-
-    /// Drains pending desktop notifications emitted by any open tab (active or background).
-    fn drain_notifications(&mut self) -> Vec<(u64, String, TerminalNotification)> {
-        let mut out = Vec::new();
-        for entry in &mut self.entries {
-            if entry.closing {
-                continue;
-            }
-            let ver = entry.session.notification_version();
-            if ver != entry.synced_notification_version {
-                entry.synced_notification_version = ver;
-                for notif in entry.session.take_notifications() {
-                    out.push((entry.id, entry.title.clone(), notif));
-                }
-            }
-        }
-        out
-    }
-
-    fn open_titles(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .filter(|e| !e.closing)
-            .take(9)
-            .map(|e| e.title.clone())
-            .collect()
-    }
-}
-
-/// Stateless consumer widget that watches [`TabTitleStore`] so background tab title updates
-/// rebuild only the tab bar rather than the entire shell and active terminal viewport.
-#[derive(Clone, StatelessWidget)]
-struct ShellTabBar {
-    window_id: Rc<StdCell<Option<WindowId>>>,
-    items: Vec<TabBarItem>,
-    theme: TerminalTheme,
-    bar_entrance_controller: AnimationController,
-    pulse_controller: AnimationController,
-    pulse_tab_id: Rc<StdCell<Option<u64>>>,
-    tab_layout_rects: Rc<RefCell<Vec<(u64, f32, f32)>>>,
-    on_select: Rc<dyn Fn(u64)>,
-    on_notification_select: Rc<dyn Fn(u64)>,
-    on_reorder: Rc<dyn Fn(usize, usize)>,
-    on_close_finished: Rc<dyn Fn(u64)>,
-}
-
-impl ShellTabBar {
-    fn build(&self, ctx: &BuildContext) -> impl Widget {
-        let store = ctx.watch::<TabTitleStore>();
-        let handle = ProviderHandle::<TabTitleStore>::of(ctx);
-        let notifier = shared_notifier();
-        let items: Vec<TabBarItem> = self
-            .items
-            .iter()
-            .cloned()
-            .map(|mut item| {
-                if let Some(title) = store.title_for(item.id) {
-                    item.title = title.to_string();
-                }
-                item
-            })
-            .collect();
-
-        let on_select = Rc::clone(&self.on_select);
-        let on_notification_select = Rc::clone(&self.on_notification_select);
-        let on_reorder = Rc::clone(&self.on_reorder);
-        let on_close_finished = Rc::clone(&self.on_close_finished);
-        let window_id = Rc::clone(&self.window_id);
-        let needs_handle = handle.clone();
-        let update_handle = handle;
-        let needs_notifier = Rc::clone(&notifier);
-        let update_notifier = notifier;
-
-        let tab_bar = TabBar::new(
-            items,
-            move |tab_id| on_select(tab_id),
-            move |from, to| on_reorder(from, to),
-            move |tab_id| on_close_finished(tab_id),
-        )
-        .theme(self.theme.clone())
-        .layout_rects(Rc::clone(&self.tab_layout_rects))
-        .needs_update(move || {
-            needs_handle.read().has_pending_updates()
-                || needs_notifier.borrow().has_pending_clicks()
-        })
-        .on_update(move || {
-            let current_window = window_id.get().unwrap_or(WindowId::MAIN);
-            if update_handle.read().has_pending_updates() {
-                let mut notifications = Vec::new();
-                update_handle.update(|store| {
-                    store.sync_titles();
-                    notifications = store.drain_notifications();
-                });
-                if !notifications.is_empty() {
-                    let mut desk = update_notifier.borrow_mut();
-                    for (tab_id, tab_title, notif) in &notifications {
-                        let target = NotificationTarget {
-                            window_id: current_window,
-                            tab_id: *tab_id,
-                        };
-                        desk.notify(target, tab_title, notif);
-                    }
-                }
-            }
-            if update_notifier.borrow().has_pending_clicks() {
-                if let Some(tab_id) = update_notifier
-                    .borrow_mut()
-                    .claim_clicked_tab_for(current_window)
-                {
-                    on_notification_select(tab_id);
-                }
-            }
-        });
-
-        let animated_bar = AnimatedPaint::new(self.bar_entrance_controller.clone(), tab_bar)
-            .effect(tab_bar_entrance_presentation);
-
-        let pulse_pill = Container::new()
-            .width(120)
-            .height(24)
-            .decoration(
-                BoxDecoration::new()
-                    .background_color(Color::Rgba(244, 114, 182, 85))
-                    .border_radius(BorderRadius::all(12.px()))
-                    .border(BoxBorder::all(
-                        BorderSlice::new()
-                            .stroke(2.px())
-                            .color(Color::Rgba(244, 114, 182, 255))
-                            .style(BorderStyle::Solid),
-                    )),
-            )
-            .child(ZeroSizedBox);
-
-        let pulse_tab = Rc::clone(&self.pulse_tab_id);
-        let layout_rects = Rc::clone(&self.tab_layout_rects);
-        let animated_pulse = AnimatedPaint::new(self.pulse_controller.clone(), pulse_pill)
-            .inert()
-            .geometry_effect(move |progress, child_size, _| {
-                let tab_rect = pulse_tab.get().and_then(|id| {
-                    layout_rects
-                        .borrow()
-                        .iter()
-                        .find(|(tid, _, _)| *tid == id)
-                        .map(|&(_, x, w)| (x, w))
-                });
-                tab_pulse_presentation(progress, tab_rect, child_size)
-            });
-
-        SizedBox::new().height(40.0).child(
-            Stack::new().children([animated_bar.boxed(), animated_pulse.boxed()]),
-        )
-    }
-}
-
 /// Standalone Saltty window shell managing terminal tabs, shortcuts, multi-window, and modals.
 #[derive(Clone, StatefulWidget)]
 pub struct SalttyShell {
@@ -419,10 +207,18 @@ impl SalttyShell {
     }
 }
 
+/// What a close confirmation dialog is asking about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseTarget {
+    Tab(u64),
+    /// This window, asked about because the application is quitting.
+    Window { running: usize },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingCloseTab {
+struct PendingClose {
     request_id: u64,
-    tab_id: u64,
+    target: CloseTarget,
     process_name: Option<String>,
 }
 
@@ -441,7 +237,9 @@ struct SalttyShellState {
     active_index: usize,
     next_id: u64,
     next_close_request_id: u64,
-    pending_close_tab: Option<PendingCloseTab>,
+    pending_close: Option<PendingClose>,
+    /// Holds a quit request back until this window has been asked about it.
+    quit_subscription: RefCell<Option<QuitRequestSubscription>>,
     active_modal: RefCell<Option<(u64, ModalHandle)>>,
     settings_open: bool,
     settings_modal: RefCell<Option<ModalHandle>>,
@@ -489,8 +287,10 @@ impl SalttyShellState {
                             title: existing.title.clone(),
                             session: Arc::clone(&tab.session),
                             synced_title_version: existing.synced_title_version,
-                            synced_notification_version: existing.synced_notification_version,
+                            synced_signal_version: existing.synced_signal_version,
                             closing: tab.closing_at.is_some(),
+                            attention: existing.attention,
+                            progress: existing.progress,
                         }
                     } else {
                         TabTitleEntry {
@@ -498,8 +298,10 @@ impl SalttyShellState {
                             title: tab.title.clone(),
                             session: Arc::clone(&tab.session),
                             synced_title_version: 0,
-                            synced_notification_version: 0,
+                            synced_signal_version: 0,
                             closing: tab.closing_at.is_some(),
+                            attention: false,
+                            progress: None,
                         }
                     }
                 })
@@ -513,6 +315,57 @@ impl SalttyShellState {
         }
     }
 
+    /// Withdraws a question about a tab. The question about the whole window, which a
+    /// quit request asked, stands until the user answers it.
+    fn drop_tab_confirmation(&mut self) {
+        if matches!(self.pending_close, Some(PendingClose { target: CloseTarget::Tab(_), .. })) {
+            self.dismiss_modal();
+            self.pending_close = None;
+        }
+    }
+
+    /// A dialog closed by `Escape` or a click outside it was answered "no": the modal
+    /// closes itself without telling the shell, so the registry is asked.
+    fn forget_dismissed_confirmation(&mut self) {
+        let dismissed = match (&self.pending_close, &*self.active_modal.borrow()) {
+            (Some(pending), Some((request_id, handle))) => {
+                *request_id == pending.request_id && !handle.is_showing()
+            }
+            _ => false,
+        };
+        if dismissed {
+            self.dismiss_modal();
+            self.pending_close = None;
+        }
+    }
+
+    /// Answers a request to quit the application by asking about this window.
+    fn request_quit(&mut self) {
+        self.forget_dismissed_confirmation();
+        // A minimized window's question would never be seen.
+        self.window_id.get().unwrap_or(WindowId::MAIN).set_minimized(false);
+        if matches!(self.pending_close, Some(PendingClose { target: CloseTarget::Window { .. }, .. })) {
+            return;
+        }
+        let busy: Vec<&TabEntry> = self
+            .tabs
+            .iter()
+            .filter(|t| t.closing_at.is_none() && t.session.has_running_foreground_process())
+            .collect();
+        let running = busy.len();
+        let process_name = match busy[..] {
+            [only] => only.session.foreground_process_name(),
+            _ => None,
+        };
+        self.ask_to_close(CloseTarget::Window { running }, process_name);
+    }
+
+    fn ask_to_close(&mut self, target: CloseTarget, process_name: Option<String>) {
+        let request_id = self.next_close_request_id;
+        self.next_close_request_id += 1;
+        self.pending_close = Some(PendingClose { request_id, target, process_name });
+    }
+
     fn dismiss_settings_modal(&self) {
         if let Some(handle) = self.settings_modal.borrow_mut().take() {
             handle.dismiss();
@@ -520,6 +373,8 @@ impl SalttyShellState {
     }
 
     fn toggle_settings(&mut self) {
+        // Settings wait for an open question, not for one already dismissed.
+        self.forget_dismissed_confirmation();
         if self.settings_open {
             let was_visible = self
                 .settings_modal
@@ -540,8 +395,7 @@ impl SalttyShellState {
     /// Starts the X-axis collapse animation for `tab_id`, or returns `true` immediately
     /// if no other open tabs remain (signaling this window should close).
     fn begin_close_tab(&mut self, tab_id: u64) -> bool {
-        self.dismiss_modal();
-        self.pending_close_tab = None;
+        self.drop_tab_confirmation();
 
         let open_count = self.tabs.iter().filter(|t| t.closing_at.is_none()).count();
         if open_count <= 1 {
@@ -715,8 +569,7 @@ impl SalttyShellState {
         if open_count <= 1 || self.active_index >= self.tabs.len() {
             return None;
         }
-        self.dismiss_modal();
-        self.pending_close_tab = None;
+        self.drop_tab_confirmation();
         let removed = self.tabs.remove(self.active_index);
         let live_title = self
             .title_store
@@ -756,7 +609,8 @@ impl State<SalttyShell> for SalttyShellState {
             active_index: 0,
             next_id: 1,
             next_close_request_id: 1,
-            pending_close_tab: None,
+            pending_close: None,
+            quit_subscription: RefCell::new(None),
             active_modal: RefCell::new(None),
             settings_open: false,
             settings_modal: RefCell::new(None),
@@ -791,6 +645,13 @@ impl State<SalttyShell> for SalttyShellState {
         // Bind menu bar commands to this shell's state and sync open tabs to the live native menu.
         bind_active_window_handler(this);
         sync_menu_titles_if_changed(&this.title_store.read().open_titles());
+        if this.quit_subscription.borrow().is_none() {
+            let subscription = quit_request::subscribe(move || {
+                // `None` only for a window already on its way out.
+                let _ = this.try_set_state(|state| state.request_quit());
+            });
+            *this.quit_subscription.borrow_mut() = Some(subscription);
+        }
 
         let theme = TerminalTheme::default();
         let bg = Color::Rgba(
@@ -800,8 +661,8 @@ impl State<SalttyShell> for SalttyShellState {
             theme.background[3],
         );
 
-        // Synchronize the confirmation modal overlay with `pending_close_tab`.
-        if let Some(pending) = this.pending_close_tab.clone() {
+        // Synchronize the confirmation modal overlay with `pending_close`.
+        if let Some(pending) = this.pending_close.clone() {
             let already_presented = this
                 .active_modal
                 .borrow()
@@ -809,11 +670,18 @@ impl State<SalttyShell> for SalttyShellState {
                 .is_some_and(|(req_id, _)| *req_id == pending.request_id);
             if !already_presented {
                 this.dismiss_modal();
-                let tab_id = pending.tab_id;
+                let target = pending.target;
                 let scope = ModalScope::capture(ctx);
                 let on_confirm = move || {
-                    this.set_state(move |state| {
-                        if state.begin_close_tab(tab_id) {
+                    this.set_state(move |state| match target {
+                        CloseTarget::Tab(tab_id) => {
+                            if state.begin_close_tab(tab_id) {
+                                state.close_this_window();
+                            }
+                        }
+                        CloseTarget::Window { .. } => {
+                            state.dismiss_modal();
+                            state.pending_close = None;
                             state.close_this_window();
                         }
                     });
@@ -821,8 +689,19 @@ impl State<SalttyShell> for SalttyShellState {
                 let on_cancel = move || {
                     this.set_state(|state| {
                         state.dismiss_modal();
-                        state.pending_close_tab = None;
+                        state.pending_close = None;
                     });
+                };
+                let dialog = match target {
+                    CloseTarget::Tab(_) => {
+                        CloseConfirmModal::new(pending.process_name, on_confirm, on_cancel)
+                    }
+                    CloseTarget::Window { running } => CloseConfirmModal::for_window(
+                        running,
+                        pending.process_name,
+                        on_confirm,
+                        on_cancel,
+                    ),
                 };
                 let handle = Modal::new()
                     .alignment(Alignment::MidCenter)
@@ -830,11 +709,7 @@ impl State<SalttyShell> for SalttyShellState {
                     .escape_dismissible(true)
                     .animation(CloseConfirmModal::transition())
                     .scope(scope)
-                    .child(CloseConfirmModal::new(
-                        pending.process_name,
-                        on_confirm,
-                        on_cancel,
-                    ))
+                    .child(dialog)
                     .show();
                 *this.active_modal.borrow_mut() = Some((pending.request_id, handle));
             }
@@ -843,7 +718,7 @@ impl State<SalttyShell> for SalttyShellState {
         }
 
         // Synchronize the settings modal overlay with `settings_open`.
-        if this.settings_open && this.pending_close_tab.is_none() {
+        if this.settings_open && this.pending_close.is_none() {
             let already_presented = this.settings_modal.borrow().is_some();
             if !already_presented {
                 let scope = ModalScope::capture(ctx);
@@ -1164,13 +1039,7 @@ fn handle_shell_command(this: StateView<SalttyShellState>, cmd: ShellCommand) {
                 let tab_id = tab.id;
                 if tab.session.has_running_foreground_process() {
                     let process_name = tab.session.foreground_process_name();
-                    let request_id = state.next_close_request_id;
-                    state.next_close_request_id += 1;
-                    state.pending_close_tab = Some(PendingCloseTab {
-                        request_id,
-                        tab_id,
-                        process_name,
-                    });
+                    state.ask_to_close(CloseTarget::Tab(tab_id), process_name);
                 } else if state.begin_close_tab(tab_id) {
                     state.close_this_window();
                 }
@@ -1249,6 +1118,7 @@ fn open_new_terminal_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widget::notifications::{NotificationTarget, shared_notifier};
 
     #[cfg(not(windows))]
     #[test]
@@ -1434,6 +1304,151 @@ mod tests {
         app.render_frame();
         app.render_frame();
         assert!(!notifier.borrow().has_pending_clicks());
+    }
+
+    #[test]
+    fn bell_marks_an_unwatched_tab_until_the_user_looks_at_it() {
+        use aimer::quiver::windows::host::mark_focused;
+
+        let notifier = shared_notifier();
+        let (bg_session, _) = TerminalSession::for_test_capture(24, 80);
+        let mut shell = SalttyShell::new(24, 80);
+        shell.initial_tab = Some((Arc::clone(&bg_session), "claude".to_string()));
+
+        let mut app = AimerApp::start_headless(shell);
+        app.render_frame();
+        dispatch_shell_command(ShellCommand::NewTab);
+        app.render_frame();
+        mark_focused(WindowId::MAIN, true);
+        notifier.borrow_mut().take_dispatched_for_test();
+        notifier.borrow_mut().take_closed_for_test();
+
+        let ring = |app: &mut _| {
+            bg_session.with_terminal_mut(|t| t.feed(b"\x07"));
+            render_twice(app);
+            notifier.borrow_mut().take_dispatched_for_test()
+        };
+        let target = NotificationTarget { window_id: WindowId::MAIN, tab_id: 1 };
+        let alert = vec![(target, "claude".to_string(), "Bell".to_string())];
+
+        assert_eq!(ring(&mut app), alert, "an unselected tab is not watched");
+        assert!(notifier.borrow_mut().take_closed_for_test().is_empty());
+
+        // Selecting the tab withdraws the alert, and a watched tab raises none.
+        dispatch_shell_command(ShellCommand::SelectTab(0));
+        render_twice(&mut app);
+        assert_eq!(notifier.borrow_mut().take_closed_for_test().len(), 1);
+        assert!(ring(&mut app).is_empty());
+
+        // The selected tab of a window without the keyboard is not watched either.
+        mark_focused(WindowId::MAIN, false);
+        assert_eq!(ring(&mut app), alert);
+        mark_focused(WindowId::MAIN, true);
+        bg_session.with_terminal_mut(|t| t.feed(b"."));
+        app.send_window_event(aimer::quiver::winit::event::WindowEvent::Focused(true));
+        render_twice(&mut app);
+        assert_eq!(notifier.borrow_mut().take_closed_for_test().len(), 1);
+        mark_focused(WindowId::MAIN, false);
+    }
+
+    fn render_twice<W: Widget + 'static>(app: &mut aimer::quiver::HeadlessAimerApp<W>) {
+        app.render_frame();
+        app.render_frame();
+    }
+
+    #[test]
+    fn every_window_asks_before_a_quit_request_is_carried_out() {
+        assert!(!aimer::quit_request::dispatch(), "nothing to hold a quit back yet");
+
+        let (first, _) = TerminalSession::for_test_capture(24, 80);
+        let mut shell = SalttyShell::new(24, 80);
+        shell.initial_tab = Some((first, "~".to_string()));
+        let mut app = AimerApp::start_headless(shell);
+        app.render_frame();
+
+        assert!(aimer::quit_request::dispatch(), "the window holds the quit back");
+        app.render_frame();
+        // Asking again while the dialog is up is harmless.
+        assert!(aimer::quit_request::dispatch());
+        app.render_frame();
+    }
+
+    #[test]
+    fn a_window_asks_again_after_its_question_was_clicked_away() {
+        use aimer::quiver::windows::host::{Request, WindowCommand, drain};
+        use aimer::quiver::winit::dpi::PhysicalPosition;
+        use aimer::quiver::winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+
+        // The headless window is 1150 by 800, with the dialog centered in it.
+        const OUTSIDE_THE_DIALOG: (f64, f64) = (20.0, 700.0);
+        const CLOSE_WINDOW_BUTTON: (f64, f64) = (642.0, 447.0);
+
+        fn settle<W: Widget + 'static>(app: &mut aimer::quiver::HeadlessAimerApp<W>) {
+            app.render_frame();
+            // Longer than the dialog's enter and exit transitions.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            app.render_frame();
+            app.render_frame();
+        }
+        fn click<W: Widget + 'static>(
+            app: &mut aimer::quiver::HeadlessAimerApp<W>,
+            (x, y): (f64, f64),
+        ) {
+            let device_id = DeviceId::dummy();
+            app.send_window_event(WindowEvent::CursorMoved {
+                device_id,
+                position: PhysicalPosition::new(x, y),
+            });
+            for state in [ElementState::Pressed, ElementState::Released] {
+                app.send_window_event(WindowEvent::MouseInput {
+                    device_id,
+                    state,
+                    button: MouseButton::Left,
+                });
+            }
+            settle(app);
+        }
+        let closes = || {
+            drain()
+                .into_iter()
+                .filter(|r| matches!(r, Request::Command(_, WindowCommand::Close)))
+                .count()
+        };
+
+        let (session, _) = TerminalSession::for_test_capture(24, 80);
+        let mut shell = SalttyShell::new(24, 80);
+        shell.initial_tab = Some((session, "~".to_string()));
+        let mut app = AimerApp::start_headless(shell);
+        app.render_frame();
+
+        aimer::quit_request::dispatch();
+        settle(&mut app);
+        click(&mut app, OUTSIDE_THE_DIALOG);
+        assert_eq!(closes(), 0);
+
+        aimer::quit_request::dispatch();
+        settle(&mut app);
+        click(&mut app, CLOSE_WINDOW_BUTTON);
+        assert_eq!(closes(), 1, "the second request must show the question again");
+    }
+
+    #[test]
+    fn a_quit_request_puts_a_window_confirmation_that_a_closing_tab_does_not_dismiss() {
+        let mut state = SalttyShellState::create(SalttyShell::new(25, 100));
+        let second = state.spawn_tab(false);
+        let second_id = second.id;
+        state.tabs.push(second);
+
+        state.request_quit();
+        let pending = state.pending_close.clone().expect("a confirmation");
+        assert!(matches!(pending.target, CloseTarget::Window { .. }));
+
+        state.request_quit();
+        assert_eq!(state.pending_close.as_ref(), Some(&pending), "one dialog, not two");
+
+        // A background shell exiting must not answer the question for the user.
+        assert!(!state.begin_close_tab(second_id));
+        assert_eq!(state.pending_close.as_ref(), Some(&pending));
     }
 
     #[cfg(not(windows))]

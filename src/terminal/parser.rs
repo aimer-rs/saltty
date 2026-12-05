@@ -6,15 +6,7 @@ use vte::Params;
 use super::cell::{CellFlags, CellStyle, TermColor};
 use super::grid::Grid;
 use super::modes::{CursorShape, MouseEncoding, MouseMode, TermModes};
-
-/// Desktop notification emitted by a terminal process via OSC 9, OSC 777, or OSC 99.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminalNotification {
-    /// Optional notification title (falls back to the tab title or app name when `None`).
-    pub title: Option<String>,
-    /// Notification body text.
-    pub body: String,
-}
+use super::notify::{NotifyState, TerminalNotification, decode_base64};
 
 /// Out-of-band events emitted by the terminal stream for the host (window/Refractor).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,12 +21,6 @@ pub enum TerminalEvent {
     Notification(TerminalNotification),
     /// Audible/visual bell (`BEL`, `0x07`).
     Bell,
-}
-
-struct PendingOsc99 {
-    id: String,
-    title: String,
-    body: String,
 }
 
 /// Internal mutable state driven by `vte::Parser`.
@@ -52,9 +38,7 @@ pub(crate) struct TerminalState {
     pub(crate) kitty_keyboard_stack: Vec<u8>,
     pub(crate) replies: Vec<u8>,
     pub(crate) events: Vec<TerminalEvent>,
-    pub(crate) notifications: Vec<TerminalNotification>,
-    pub(crate) notification_version: u64,
-    osc99_pending: Vec<PendingOsc99>,
+    pub(crate) notify: NotifyState,
 }
 
 impl TerminalState {
@@ -73,9 +57,7 @@ impl TerminalState {
             kitty_keyboard_stack: Vec::new(),
             replies: Vec::new(),
             events: Vec::new(),
-            notifications: Vec::new(),
-            notification_version: 0,
-            osc99_pending: Vec::new(),
+            notify: NotifyState::default(),
         }
     }
 
@@ -112,83 +94,10 @@ impl TerminalState {
         }
     }
 
-    fn push_notification(&mut self, title: Option<String>, body: String) {
-        let title = title.filter(|t| !t.is_empty());
-        if title.is_none() && body.is_empty() {
-            return;
-        }
-        let notif = TerminalNotification { title, body };
-        self.notifications.push(notif.clone());
-        self.notification_version = self.notification_version.wrapping_add(1);
-        self.events.push(TerminalEvent::Notification(notif));
-    }
-
-    fn handle_osc_99(&mut self, params: &[&[u8]]) {
-        let meta = params.get(1).copied().unwrap_or(b"");
-        let raw_payload = join_osc_params(&params[2.min(params.len())..]);
-
-        let mut id = String::new();
-        let mut done = true;
-        let mut part = "title";
-        let mut base64_encoded = false;
-
-        for pair in meta.split(|&b| b == b':') {
-            if let Some(eq) = pair.iter().position(|&b| b == b'=') {
-                let key = &pair[..eq];
-                let val = &pair[eq + 1..];
-                match key {
-                    b"i" => id = String::from_utf8_lossy(val).into_owned(),
-                    b"d" => done = val != b"0",
-                    b"p" => {
-                        part = match val {
-                            b"body" => "body",
-                            b"title" => "title",
-                            _ => "other",
-                        };
-                    }
-                    b"e" => base64_encoded = val == b"1",
-                    _ => {}
-                }
-            }
-        }
-
-        if part == "other" {
-            return;
-        }
-
-        let text = if base64_encoded {
-            match decode_base64(&raw_payload) {
-                Some(decoded) => String::from_utf8_lossy(&decoded).into_owned(),
-                None => return,
-            }
-        } else {
-            String::from_utf8_lossy(&raw_payload).into_owned()
-        };
-
-        let existing_pos = self.osc99_pending.iter().position(|p| p.id == id);
-        let mut entry = if let Some(pos) = existing_pos {
-            self.osc99_pending.swap_remove(pos)
-        } else {
-            PendingOsc99 {
-                id,
-                title: String::new(),
-                body: String::new(),
-            }
-        };
-
-        match part {
-            "body" => entry.body.push_str(&text),
-            _ => entry.title.push_str(&text),
-        }
-
-        if done {
-            self.push_notification(Some(entry.title), entry.body);
-        } else {
-            // Cap buffered incomplete multi-chunk notifications to bound memory.
-            if self.osc99_pending.len() >= 16 {
-                self.osc99_pending.remove(0);
-            }
-            self.osc99_pending.push(entry);
+    /// Reports a queued notification to the host's event stream as well.
+    fn notified(&mut self, notification: Option<TerminalNotification>) {
+        if let Some(notification) = notification {
+            self.events.push(TerminalEvent::Notification(notification));
         }
     }
 
@@ -198,6 +107,7 @@ impl TerminalState {
         self.modes = TermModes::default();
         self.style = CellStyle::DEFAULT;
         self.kitty_keyboard_stack.clear();
+        self.notify.reset();
     }
 
     fn enter_alt_screen(&mut self, save_cursor: bool, clear: bool) {
@@ -478,7 +388,10 @@ impl vte::Perform for TerminalState {
 
     fn execute(&mut self, byte: u8) {
         match byte {
-            0x07 => self.events.push(TerminalEvent::Bell),
+            0x07 => {
+                self.notify.bell();
+                self.events.push(TerminalEvent::Bell);
+            }
             0x08 => self.active_grid_mut().move_cursor_left(1),
             0x09 => self.active_grid_mut().tab_forward(1),
             0x0A..=0x0C => {
@@ -771,12 +684,8 @@ impl vte::Perform for TerminalState {
                 }
             }
             b"9" => {
-                // OSC 9;4;... is the ConEmu/Ghostty progress bar sequence, not a notification.
-                if params.get(1) != Some(&b"4".as_slice()) && params.len() > 1 {
-                    let body_bytes = join_osc_params(&params[1..]);
-                    let body = String::from_utf8_lossy(&body_bytes).into_owned();
-                    self.push_notification(None, body);
-                }
+                let notification = self.notify.osc_9(params);
+                self.notified(notification);
             }
             b"52" => {
                 // OSC 52 ; selection ; base64 ST
@@ -790,66 +699,16 @@ impl vte::Perform for TerminalState {
                 }
             }
             b"99" => {
-                self.handle_osc_99(params);
+                let notification = self.notify.osc_99(params, &mut self.replies);
+                self.notified(notification);
             }
+            b"133" => self.notify.osc_133(params),
             b"777" => {
-                // OSC 777 ; notify ; title ; body ST
-                if params.get(1) == Some(&b"notify".as_slice()) {
-                    let title = params
-                        .get(2)
-                        .map(|b| String::from_utf8_lossy(b).into_owned());
-                    let body_bytes = join_osc_params(&params[3.min(params.len())..]);
-                    let body = String::from_utf8_lossy(&body_bytes).into_owned();
-                    self.push_notification(title, body);
-                }
+                let notification = self.notify.osc_777(params);
+                self.notified(notification);
             }
+            b"1337" => self.notify.osc_1337(params),
             _ => {}
         }
     }
-}
-
-/// Rejoins OSC parameters split on `;` by `vte` so embedded semicolons in notification
-/// text are preserved verbatim.
-fn join_osc_params(parts: &[&[u8]]) -> Vec<u8> {
-    if parts.is_empty() {
-        return Vec::new();
-    }
-    let cap: usize = parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
-    let mut out = Vec::with_capacity(cap);
-    for (idx, part) in parts.iter().enumerate() {
-        if idx > 0 {
-            out.push(b';');
-        }
-        out.extend_from_slice(part);
-    }
-    out
-}
-
-/// Decodes standard base64 bytes (ignoring ASCII whitespace) without external dependencies.
-fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-
-    for &b in input {
-        if b.is_ascii_whitespace() || b == b'=' {
-            continue;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-
-    Some(out)
 }

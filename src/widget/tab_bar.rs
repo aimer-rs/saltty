@@ -19,6 +19,7 @@ use aimer::{
 };
 
 use super::palette::TerminalTheme;
+use super::tab_badge::TabBadge;
 
 /// Snapshot of a single tab passed to [`TabBar`].
 #[derive(Clone, Debug)]
@@ -54,6 +55,7 @@ struct EllipsizedTab {
 #[derive(Clone)]
 pub struct TabBar {
     items: Vec<TabBarItem>,
+    badges: Vec<(u64, TabBadge)>,
     theme: TerminalTheme,
     font_family: FontFamily,
     left_inset: f32,
@@ -78,6 +80,7 @@ impl TabBar {
     ) -> Self {
         Self {
             items,
+            badges: Vec::new(),
             theme: TerminalTheme::default(),
             font_family: FontFamily::SANS_SERIF,
             left_inset: 80.0,
@@ -96,6 +99,12 @@ impl TabBar {
     /// Sets the visual theme.
     pub fn theme(mut self, theme: TerminalTheme) -> Self {
         self.theme = theme;
+        self
+    }
+
+    /// Sets the [`TabBadge`] of each tab, by id. A tab not listed has none.
+    pub fn badges(mut self, badges: Vec<(u64, TabBadge)>) -> Self {
+        self.badges = badges;
         self
     }
 
@@ -134,6 +143,7 @@ impl Widget for TabBar {
     fn to_element(self, _ctx: &BuildContext) -> AnyElement {
         TabBarElement {
             items: RefCell::new(self.items),
+            badges: self.badges,
             theme: self.theme,
             font_family: self.font_family,
             left_inset: self.left_inset,
@@ -174,6 +184,7 @@ struct DragState {
 
 struct TabBarElement {
     items: RefCell<Vec<TabBarItem>>,
+    badges: Vec<(u64, TabBadge)>,
     theme: TerminalTheme,
     font_family: FontFamily,
     left_inset: f32,
@@ -211,6 +222,10 @@ impl TabBarElement {
     const HOVER_EXPAND_SECS: f32 = 0.16;
     const MIN_NEIGHBOR_WIDTH: f32 = 56.0;
     const HOVER_EXTRA_PAD: f32 = 24.0;
+
+    fn badge(&self, tab_id: u64) -> Option<TabBadge> {
+        self.badges.iter().find(|(id, _)| *id == tab_id).map(|&(_, badge)| badge)
+    }
 
     fn bump_paint(&self) {
         self.paint_ver.set(self.paint_ver.get().wrapping_add(1));
@@ -497,6 +512,19 @@ impl Drawable for TabBarElement {
                 None,
                 true,
             );
+            // The lone title has no pill: the badge sits just before and under it.
+            if let Some(badge) = self.badge(items[0].id) {
+                let pad = TabBadge::PROGRESS_INSET;
+                badge.paint(
+                    &canvas,
+                    Rect::new(
+                        self.left_inset - pad,
+                        (self.height - Self::PILL_HEIGHT) * 0.5,
+                        avail_w + pad * 2.0,
+                        Self::PILL_HEIGHT,
+                    ),
+                );
+            }
             *self.ellipsized_tabs.borrow_mut() = ellipsized;
             self.last_painted_ver.set(self.paint_ver.get());
             return;
@@ -731,6 +759,9 @@ impl TabBarElement {
                 None,
                 true,
             );
+        }
+        if let Some(badge) = self.badge(item.id) {
+            badge.paint(canvas, Rect::new(x, y, w, Self::PILL_HEIGHT));
         }
         full_text_w
     }

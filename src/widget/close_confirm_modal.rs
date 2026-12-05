@@ -1,4 +1,5 @@
-//! Confirmation modal shown when closing a tab with an active foreground process.
+//! Confirmation modal shown when closing a tab with an active foreground process, and
+//! for each window when the application is asked to quit.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,9 +11,19 @@ use aimer::modal::ModalAnimation;
 use aimer::style::*;
 use aimer::*;
 
-/// Modal dialog asking the user to confirm closing a terminal tab with a running process.
+/// What the dialog is about to close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Subject {
+    Tab,
+    /// A window, with this many tabs that have a process running.
+    Window { running: usize },
+}
+
+/// Modal dialog asking the user to confirm closing a terminal tab with a running
+/// process, or a window.
 #[derive(Clone, StatelessWidget)]
 pub struct CloseConfirmModal {
+    subject: Subject,
     process_name: Option<String>,
     on_confirm: Rc<dyn Fn()>,
     on_cancel: Rc<dyn Fn()>,
@@ -32,9 +43,34 @@ impl CloseConfirmModal {
         on_cancel: impl Fn() + 'static,
     ) -> Self {
         Self {
+            subject: Subject::Tab,
             process_name,
             on_confirm: Rc::new(on_confirm),
             on_cancel: Rc::new(on_cancel),
+        }
+    }
+
+    /// Creates the dialog confirming that a whole window is to be closed. `running`
+    /// counts its tabs with a foreground process, and `process_name` names the
+    /// process when there is exactly one.
+    pub fn for_window(
+        running: usize,
+        process_name: Option<String>,
+        on_confirm: impl Fn() + 'static,
+        on_cancel: impl Fn() + 'static,
+    ) -> Self {
+        Self {
+            subject: Subject::Window { running },
+            ..Self::new(process_name, on_confirm, on_cancel)
+        }
+    }
+
+    /// Builds the body span of the window dialog.
+    pub(crate) fn window_message_span(running: usize, process_name: Option<&str>) -> TextSpan {
+        match running {
+            0 => TextSpan::root([TextSpan::new("Its tabs will be closed.")]),
+            1 => Self::message_span(process_name),
+            n => TextSpan::root([TextSpan::new(format!("{n} processes will be terminated."))]),
         }
     }
 
@@ -65,6 +101,18 @@ impl CloseConfirmModal {
 
     fn build(&self, _ctx: &BuildContext) -> impl Widget {
         let font = FontFamily::SANS_SERIF;
+        let (question, confirm_label, message) = match self.subject {
+            Subject::Tab => (
+                "Do you want to terminate the process in this tab ?",
+                "Close Tab",
+                Self::message_span(self.process_name.as_deref()),
+            ),
+            Subject::Window { running } => (
+                "Do you want to close this window ?",
+                "Close Window",
+                Self::window_message_span(running, self.process_name.as_deref()),
+            ),
+        };
         let confirm_key = Rc::clone(&self.on_confirm);
         let cancel_key = Rc::clone(&self.on_cancel);
         let confirm_btn = Rc::clone(&self.on_confirm);
@@ -90,7 +138,7 @@ impl CloseConfirmModal {
                     .horizontal_alignment(BoxAlignment::Start)
                     .children([
                         SizedBox::new().height(12).boxed(),
-                        Text::new("Do you want to terminate the process in this tab ?")
+                        Text::new(question)
                             .text_style(
                                 TextStyle::new()
                                     .font_family(font)
@@ -101,7 +149,7 @@ impl CloseConfirmModal {
                             )
                             .boxed(),
                         SizedBox::new().height(16).boxed(),
-                        RichText::new(Self::message_span(self.process_name.as_deref()))
+                        RichText::new(message)
                             .text_style(
                                 TextStyle::new()
                                     .font_family(font)
@@ -125,7 +173,7 @@ impl CloseConfirmModal {
                                 )),
                                 SizedBox::new().width(10).boxed(),
                                 Expanded::new().box_child(action_button(
-                                    "Close Tab",
+                                    confirm_label,
                                     font,
                                     Color::Rgba(244, 114, 182, 255),
                                     Color::Rgba(24, 24, 30, 255),
@@ -210,6 +258,22 @@ mod tests {
             assert_eq!(spans[0].text.as_ref(), "The process will be terminated.");
             assert_ne!(spans[0].style.font_weight, FontWeight::Bold);
         }
+    }
+
+    #[test]
+    fn window_message_says_what_closing_it_ends() {
+        let base = TextStyle::new().font_size(13);
+        let text = |running, name: Option<&str>| {
+            CloseConfirmModal::window_message_span(running, name)
+                .flatten(&base)
+                .iter()
+                .map(|span| span.text.as_ref().to_string())
+                .collect::<String>()
+        };
+        assert_eq!(text(0, None), "Its tabs will be closed.");
+        assert_eq!(text(1, Some("vim")), "vim will be terminated.");
+        assert_eq!(text(1, None), "The process will be terminated.");
+        assert_eq!(text(3, Some("vim")), "3 processes will be terminated.");
     }
 
     #[test]

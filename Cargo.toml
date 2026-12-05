@@ -15,9 +15,9 @@ lib = []
 
 
 [dependencies]
-aimer = { git = "https://github.com/aimer-rs/aimer.git", branch = "main", features = ["cupid", "icons", "provider"] }
-# uncomment this if you want to do the local Aimer development
-# aimer = { path = "../aimer", features = ["cupid", "icons"] }
+# Local Aimer, needed for `aimer::quit_request` until it is on the remote.
+# aimer = { git = "https://github.com/aimer-rs/aimer.git", branch = "main", features = ["cupid", "icons", "provider"] }
+aimer = { path = "../aimer", features = ["cupid", "icons", "provider"] }
 portable-pty = "0.9.0"
 unicode-width = "0.2.3"
 vte = "0.15.0"
