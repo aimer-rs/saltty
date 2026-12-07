@@ -4,7 +4,7 @@
 use std::cell::{Cell as StdCell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use aimer::time::Instant;
 
 use aimer::animation::{AnimationController, curves};
@@ -12,11 +12,13 @@ use aimer::input::TextEditingController;
 use aimer::modal::{Modal, ModalHandle, ModalScope};
 use aimer::provider::{Observation, Provider, ProviderHandle};
 use aimer::quit_request::{self, QuitRequestSubscription};
+use aimer::shortcut::KeyChord;
 use aimer::shortcut::menu::{AppMenu, Menu, set_app_menu};
 use aimer::style::*;
 use aimer::*;
 
 use crate::pty::{PtyConfig, TerminalSession};
+use crate::settings::SalttySettings;
 use crate::terminal::{SearchMatch, format_dropped_paths};
 
 use super::close_confirm_modal::CloseConfirmModal;
@@ -51,6 +53,75 @@ enum ShellCommand {
     SelectTab(usize),
 }
 
+impl ShellCommand {
+    const NEW_WINDOW_CHORD: &'static str = "CmdOrCtrl+N";
+    const DETACH_TAB_CHORD: &'static str = "CmdOrCtrl+Shift+N";
+    const NEW_TAB_CHORD: &'static str = if cfg!(target_vendor = "apple") {
+        "Cmd+T"
+    } else {
+        "Ctrl+Shift+T"
+    };
+    const CLOSE_TAB_CHORD: &'static str = if cfg!(target_vendor = "apple") {
+        "Cmd+W"
+    } else {
+        "Ctrl+Shift+W"
+    };
+    const PREV_TAB_CHORD: &'static str = if cfg!(target_vendor = "apple") {
+        "Cmd+Left"
+    } else {
+        "Ctrl+Shift+Left"
+    };
+    const NEXT_TAB_CHORD: &'static str = if cfg!(target_vendor = "apple") {
+        "Cmd+Right"
+    } else {
+        "Ctrl+Shift+Right"
+    };
+    const FIND_CHORD: &'static str = "CmdOrCtrl+F";
+    const SETTINGS_CHORD: &'static str = "CmdOrCtrl+,";
+    const ZOOM_IN_CHORD: &'static str = "CmdOrCtrl+=";
+    const ZOOM_IN_SHIFT_CHORD: &'static str = "CmdOrCtrl+Shift+=";
+    const ZOOM_OUT_CHORD: &'static str = "CmdOrCtrl+-";
+    const ZOOM_RESET_CHORD: &'static str = "CmdOrCtrl+0";
+
+    fn select_tab_chord(idx: usize) -> String {
+        if cfg!(target_vendor = "apple") {
+            format!("Cmd+{}", idx + 1)
+        } else {
+            format!("Ctrl+{}", idx + 1)
+        }
+    }
+
+    /// Cached shell shortcut chords that `TerminalView` lets bubble up to `SalttyShell`'s
+    /// `Shortcuts` scope instead of forwarding to the PTY.
+    fn passthrough_chords() -> Arc<[KeyChord]> {
+        static CHORDS: OnceLock<Arc<[KeyChord]>> = OnceLock::new();
+        Arc::clone(CHORDS.get_or_init(|| {
+            let mut chords = Vec::with_capacity(21);
+            for raw in [
+                Self::NEW_WINDOW_CHORD,
+                Self::DETACH_TAB_CHORD,
+                Self::NEW_TAB_CHORD,
+                Self::CLOSE_TAB_CHORD,
+                Self::PREV_TAB_CHORD,
+                Self::NEXT_TAB_CHORD,
+                Self::FIND_CHORD,
+                Self::SETTINGS_CHORD,
+                Self::ZOOM_IN_CHORD,
+                Self::ZOOM_IN_SHIFT_CHORD,
+                Self::ZOOM_OUT_CHORD,
+                Self::ZOOM_RESET_CHORD,
+            ] {
+                chords.push(KeyChord::parse(raw).expect("shell shortcut chord must be valid"));
+            }
+            for idx in 0..9usize {
+                let raw = Self::select_tab_chord(idx);
+                chords.push(KeyChord::parse(&raw).expect("tab shortcut chord must be valid"));
+            }
+            Arc::from(chords)
+        }))
+    }
+}
+
 thread_local! {
     static SHELL_COMMAND_HANDLER: RefCell<Option<Rc<dyn Fn(ShellCommand)>>> =
         const { RefCell::new(None) };
@@ -66,32 +137,11 @@ fn dispatch_shell_command(cmd: ShellCommand) {
 
 /// Installs or updates the native application menu with shortcuts and only the currently open tabs.
 pub fn install_menu(tab_titles: &[&str]) {
-    let new_tab = if cfg!(target_vendor = "apple") {
-        "Cmd+T"
-    } else {
-        "Ctrl+Shift+T"
-    };
-    let close_tab = if cfg!(target_vendor = "apple") {
-        "Cmd+W"
-    } else {
-        "Ctrl+Shift+W"
-    };
-    let prev_tab = if cfg!(target_vendor = "apple") {
-        "Cmd+Left"
-    } else {
-        "Ctrl+Shift+Left"
-    };
-    let next_tab = if cfg!(target_vendor = "apple") {
-        "Cmd+Right"
-    } else {
-        "Ctrl+Shift+Right"
-    };
-
     let mut tab_menu = Menu::new("Tab")
-        .item("Previous Tab", prev_tab, || {
+        .item("Previous Tab", ShellCommand::PREV_TAB_CHORD, || {
             dispatch_shell_command(ShellCommand::PrevTab);
         })
-        .item("Next Tab", next_tab, || {
+        .item("Next Tab", ShellCommand::NEXT_TAB_CHORD, || {
             dispatch_shell_command(ShellCommand::NextTab);
         });
 
@@ -99,11 +149,7 @@ pub fn install_menu(tab_titles: &[&str]) {
     if visible_count > 0 {
         tab_menu = tab_menu.separator();
         for (idx, title) in tab_titles.iter().take(visible_count).enumerate() {
-            let chord = if cfg!(target_vendor = "apple") {
-                format!("Cmd+{}", idx + 1)
-            } else {
-                format!("Ctrl+{}", idx + 1)
-            };
+            let chord = ShellCommand::select_tab_chord(idx);
             let label = if title.is_empty() {
                 format!("Tab {}", idx + 1)
             } else {
@@ -121,37 +167,37 @@ pub fn install_menu(tab_titles: &[&str]) {
         AppMenu::new()
             .menu(
                 Menu::new("File")
-                    .item("New Window", "CmdOrCtrl+N", || {
+                    .item("New Window", ShellCommand::NEW_WINDOW_CHORD, || {
                         dispatch_shell_command(ShellCommand::NewWindow);
                     })
-                    .item("New Tab", new_tab, || {
+                    .item("New Tab", ShellCommand::NEW_TAB_CHORD, || {
                         dispatch_shell_command(ShellCommand::NewTab);
                     })
-                    .item("Move Tab to New Window", "CmdOrCtrl+Shift+N", || {
+                    .item("Move Tab to New Window", ShellCommand::DETACH_TAB_CHORD, || {
                         dispatch_shell_command(ShellCommand::DetachTabToWindow);
                     })
                     .separator()
-                    .item("Settings\u{2026}", "CmdOrCtrl+,", || {
+                    .item("Settings\u{2026}", ShellCommand::SETTINGS_CHORD, || {
                         dispatch_shell_command(ShellCommand::OpenSettings);
                     })
                     .separator()
-                    .item("Close Tab", close_tab, || {
+                    .item("Close Tab", ShellCommand::CLOSE_TAB_CHORD, || {
                         dispatch_shell_command(ShellCommand::CloseActiveTab);
                     }),
             )
             .menu(
                 Menu::new("View")
-                    .item("Find\u{2026}", "CmdOrCtrl+F", || {
+                    .item("Find\u{2026}", ShellCommand::FIND_CHORD, || {
                         dispatch_shell_command(ShellCommand::Find);
                     })
                     .separator()
-                    .item("Zoom In", "CmdOrCtrl+=", || {
+                    .item("Zoom In", ShellCommand::ZOOM_IN_CHORD, || {
                         dispatch_shell_command(ShellCommand::ZoomIn);
                     })
-                    .item("Zoom Out", "CmdOrCtrl+-", || {
+                    .item("Zoom Out", ShellCommand::ZOOM_OUT_CHORD, || {
                         dispatch_shell_command(ShellCommand::ZoomOut);
                     })
-                    .item("Actual Size", "CmdOrCtrl+0", || {
+                    .item("Actual Size", ShellCommand::ZOOM_RESET_CHORD, || {
                         dispatch_shell_command(ShellCommand::ZoomReset);
                     }),
             )
@@ -240,10 +286,13 @@ struct SalttyShellState {
     pending_close: Option<PendingClose>,
     /// Holds a quit request back until this window has been asked about it.
     quit_subscription: RefCell<Option<QuitRequestSubscription>>,
+    /// Holds OS close requests (`Alt+F4`, taskbar close, native close button) back for this window.
+    close_subscription: RefCell<Option<(WindowId, aimer::CloseRequestSubscription)>>,
     active_modal: RefCell<Option<(u64, ModalHandle)>>,
     settings_open: bool,
     settings_modal: RefCell<Option<ModalHandle>>,
     scroll_settings: ScrollSettings,
+    unix_paths: bool,
     search_open: bool,
     search_query: String,
     search_matches: Arc<Vec<SearchMatch>>,
@@ -276,6 +325,7 @@ impl SalttyShellState {
     /// Reconciles `title_store` entries with `self.tabs` while preserving live synced titles.
     fn sync_title_store_structure(&self) {
         self.title_store.update(|store| {
+            store.unix_paths = self.unix_paths;
             let prev = std::mem::take(&mut store.entries);
             store.entries = self
                 .tabs
@@ -369,6 +419,19 @@ impl SalttyShellState {
     fn dismiss_settings_modal(&self) {
         if let Some(handle) = self.settings_modal.borrow_mut().take() {
             handle.dismiss();
+        }
+    }
+
+    fn persist_settings(&self) {
+        #[cfg(not(test))]
+        {
+            let settings = SalttySettings {
+                scroll: self.scroll_settings,
+                unix_paths: self.unix_paths,
+            };
+            if let Err(err) = settings.save() {
+                aimer::console::warn!("Failed to persist Saltty settings: {err}");
+            }
         }
     }
 
@@ -594,6 +657,11 @@ impl State<SalttyShell> for SalttyShellState {
         let bar_entrance_controller = AnimationController::with_millis(180, curves::EASE_OUT);
         bar_entrance_controller.set_value(1.0);
         let pulse_controller = AnimationController::with_millis(720, curves::LINEAR);
+        #[cfg(not(test))]
+        let initial_settings = SalttySettings::load();
+        #[cfg(test)]
+        let initial_settings = SalttySettings::default();
+
         let mut state = Self {
             default_rows: widget.default_rows,
             default_cols: widget.default_cols,
@@ -611,10 +679,12 @@ impl State<SalttyShell> for SalttyShellState {
             next_close_request_id: 1,
             pending_close: None,
             quit_subscription: RefCell::new(None),
+            close_subscription: RefCell::new(None),
             active_modal: RefCell::new(None),
             settings_open: false,
             settings_modal: RefCell::new(None),
-            scroll_settings: ScrollSettings::default(),
+            scroll_settings: initial_settings.scroll,
+            unix_paths: initial_settings.unix_paths,
             search_open: false,
             search_query: String::new(),
             search_matches: Arc::new(Vec::new()),
@@ -651,6 +721,18 @@ impl State<SalttyShell> for SalttyShellState {
                 let _ = this.try_set_state(|state| state.request_quit());
             });
             *this.quit_subscription.borrow_mut() = Some(subscription);
+        }
+        let target_window = this.window_id.get().unwrap_or(WindowId::MAIN);
+        let needs_close_sub = this
+            .close_subscription
+            .borrow()
+            .as_ref()
+            .is_none_or(|(bound_id, _)| *bound_id != target_window);
+        if needs_close_sub {
+            let subscription = target_window.on_close_request(move || {
+                let _ = this.try_set_state(|state| state.request_quit());
+            });
+            *this.close_subscription.borrow_mut() = Some((target_window, subscription));
         }
 
         let theme = TerminalTheme::default();
@@ -723,9 +805,20 @@ impl State<SalttyShell> for SalttyShellState {
             if !already_presented {
                 let scope = ModalScope::capture(ctx);
                 let initial = this.scroll_settings;
+                let initial_unix_paths = this.unix_paths;
                 let on_change = move |next: ScrollSettings| {
                     this.set_state(move |state| {
                         state.scroll_settings = next;
+                        state.persist_settings();
+                    });
+                };
+                let on_unix_paths_change = move |enabled: bool| {
+                    this.set_state(move |state| {
+                        state.unix_paths = enabled;
+                        state.persist_settings();
+                        state.title_store.update(|store| {
+                            store.set_unix_paths(enabled);
+                        });
                     });
                 };
                 let on_close = move || {
@@ -740,7 +833,10 @@ impl State<SalttyShell> for SalttyShellState {
                     .escape_dismissible(true)
                     .animation(SettingsModal::transition())
                     .scope(scope)
-                    .child(SettingsModal::new(initial, on_change, on_close))
+                    .child(
+                        SettingsModal::new(initial, on_change, on_close)
+                            .unix_paths(initial_unix_paths, on_unix_paths_change),
+                    )
                     .show();
                 *this.settings_modal.borrow_mut() = Some(handle);
             }
@@ -808,6 +904,10 @@ impl State<SalttyShell> for SalttyShellState {
                     }
                 });
             }),
+            #[cfg(target_os = "windows")]
+            on_close_window: Rc::new(move || {
+                this.set_state(|state| state.request_quit());
+            }),
         }
         .boxed();
 
@@ -827,6 +927,7 @@ impl State<SalttyShell> for SalttyShellState {
             };
             let font_size = this.font_size;
             let scroll_settings = this.scroll_settings;
+            let unix_paths = this.unix_paths;
             let search_open = this.search_open;
             let settings_open = this.settings_open;
 
@@ -845,7 +946,9 @@ impl State<SalttyShell> for SalttyShellState {
                         .theme(theme.clone())
                         .font_size(font_size)
                         .scroll_settings(scroll_settings)
+                        .unix_paths(unix_paths)
                         .handle_zoom_locally(false)
+                        .passthrough_shortcuts(ShellCommand::passthrough_chords())
                         .auto_focus(!search_open && !settings_open)
                         .drop_hovered(drag_state.is_hovered)
                         .padding_top(6.0)
@@ -896,72 +999,47 @@ impl State<SalttyShell> for SalttyShellState {
             SizedBox::new().boxed()
         };
 
-        let new_tab_chord = if cfg!(target_vendor = "apple") {
-            "Cmd+T"
-        } else {
-            "Ctrl+Shift+T"
-        };
-        let close_tab_chord = if cfg!(target_vendor = "apple") {
-            "Cmd+W"
-        } else {
-            "Ctrl+Shift+W"
-        };
-        let prev_tab_chord = if cfg!(target_vendor = "apple") {
-            "Cmd+Left"
-        } else {
-            "Ctrl+Shift+Left"
-        };
-        let next_tab_chord = if cfg!(target_vendor = "apple") {
-            "Cmd+Right"
-        } else {
-            "Ctrl+Shift+Right"
-        };
-
         let mut shortcuts = Shortcuts::new()
             .window(true)
-            .bind_str("CmdOrCtrl+N", move || {
+            .bind_str(ShellCommand::NEW_WINDOW_CHORD, move || {
                 handle_shell_command(this, ShellCommand::NewWindow);
             })
-            .bind_str("CmdOrCtrl+Shift+N", move || {
+            .bind_str(ShellCommand::DETACH_TAB_CHORD, move || {
                 handle_shell_command(this, ShellCommand::DetachTabToWindow);
             })
-            .bind_str(new_tab_chord, move || {
+            .bind_str(ShellCommand::NEW_TAB_CHORD, move || {
                 handle_shell_command(this, ShellCommand::NewTab);
             })
-            .bind_str(close_tab_chord, move || {
+            .bind_str(ShellCommand::CLOSE_TAB_CHORD, move || {
                 handle_shell_command(this, ShellCommand::CloseActiveTab);
             })
-            .bind_str(prev_tab_chord, move || {
+            .bind_str(ShellCommand::PREV_TAB_CHORD, move || {
                 handle_shell_command(this, ShellCommand::PrevTab);
             })
-            .bind_str(next_tab_chord, move || {
+            .bind_str(ShellCommand::NEXT_TAB_CHORD, move || {
                 handle_shell_command(this, ShellCommand::NextTab);
             })
-            .bind_str("CmdOrCtrl+F", move || {
+            .bind_str(ShellCommand::FIND_CHORD, move || {
                 handle_shell_command(this, ShellCommand::Find);
             })
-            .bind_str("CmdOrCtrl+,", move || {
+            .bind_str(ShellCommand::SETTINGS_CHORD, move || {
                 handle_shell_command(this, ShellCommand::OpenSettings);
             })
-            .bind_str("CmdOrCtrl+=", move || {
+            .bind_str(ShellCommand::ZOOM_IN_CHORD, move || {
                 handle_shell_command(this, ShellCommand::ZoomIn);
             })
-            .bind_str("CmdOrCtrl+Shift+=", move || {
+            .bind_str(ShellCommand::ZOOM_IN_SHIFT_CHORD, move || {
                 handle_shell_command(this, ShellCommand::ZoomIn);
             })
-            .bind_str("CmdOrCtrl+-", move || {
+            .bind_str(ShellCommand::ZOOM_OUT_CHORD, move || {
                 handle_shell_command(this, ShellCommand::ZoomOut);
             })
-            .bind_str("CmdOrCtrl+0", move || {
+            .bind_str(ShellCommand::ZOOM_RESET_CHORD, move || {
                 handle_shell_command(this, ShellCommand::ZoomReset);
             });
 
         for idx in 0..9usize {
-            let chord = if cfg!(target_vendor = "apple") {
-                format!("Cmd+{}", idx + 1)
-            } else {
-                format!("Ctrl+{}", idx + 1)
-            };
+            let chord = ShellCommand::select_tab_chord(idx);
             shortcuts = shortcuts.bind_str(&chord, move || {
                 handle_shell_command(this, ShellCommand::SelectTab(idx));
             });
@@ -1100,6 +1178,8 @@ fn open_new_terminal_window(
     let id = NewWindow::new()
         .title("Saltty")
         .size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        .extend_into_titlebar(cfg!(target_os = "windows"))
+        .titlebar_drag_height(40.0)
         .builder(move |_| {
             let tab = initial_slot.borrow_mut().take();
             SalttyShell::for_secondary_window(
@@ -1513,5 +1593,210 @@ mod tests {
         app.render_frame();
         dispatch_shell_command(ShellCommand::OpenSettings);
         app.render_frame();
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn ctrl_shortcuts_reach_saltty_shell_while_terminal_view_is_focused() {
+        use aimer::events::element::{ElementEvent, KeyAction, Modifiers, NamedKey};
+        use aimer::quiver::aimer_app::AimerNativePlatformEvent;
+
+        let (session, captured) = TerminalSession::for_test_capture(24, 80);
+        let mut shell = SalttyShell::new(24, 80);
+        shell.initial_tab = Some((Arc::clone(&session), "tab-one".to_string()));
+
+        let mut app = AimerApp::start_headless(shell);
+        app.render_frame();
+        app.render_frame();
+
+        fn send_key<W: Widget + 'static>(
+            app: &mut aimer::quiver::HeadlessAimerApp<W>,
+            key: NamedKey,
+            modifiers: Modifiers,
+        ) {
+            app.send_user_event(AimerNativePlatformEvent::NativeInput {
+                event: ElementEvent::KeyInput {
+                    key,
+                    action: KeyAction::Pressed,
+                    modifiers,
+                },
+                modifiers,
+            });
+            app.render_frame();
+            app.render_frame();
+        }
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        // Plain terminal control keys must keep reaching the PTY.
+        send_key(&mut app, NamedKey::Other("c".to_string()), ctrl);
+        send_key(&mut app, NamedKey::Other("d".to_string()), ctrl);
+        assert_eq!(
+            std::mem::take(&mut *captured.lock().expect("capture lock")),
+            b"\x03\x04",
+            "Ctrl+C and Ctrl+D must still be forwarded to the PTY"
+        );
+
+        // Ctrl+Shift+T must open a second tab and NOT leak ^T (\x14) to the first tab's PTY.
+        send_key(&mut app, NamedKey::Other("t".to_string()), ctrl_shift);
+        assert!(
+            captured.lock().expect("capture lock").is_empty(),
+            "Ctrl+Shift+T must not leak bytes to the PTY"
+        );
+        let titles_after_new = LAST_MENU_TABS.with(|slot| slot.borrow().clone());
+        assert_eq!(
+            titles_after_new.len(),
+            2,
+            "Ctrl+Shift+T should open a second tab, got {titles_after_new:?}"
+        );
+
+        // Ctrl+Shift+Left must switch back to tab 1 so typing goes to tab 1's captured PTY.
+        send_key(&mut app, NamedKey::ArrowLeft, ctrl_shift);
+        send_key(&mut app, NamedKey::Other("l".to_string()), ctrl);
+        assert_eq!(
+            std::mem::take(&mut *captured.lock().expect("capture lock")),
+            b"\x0c",
+            "Ctrl+Shift+Left should focus tab 1 so Ctrl+L reaches tab 1's PTY"
+        );
+
+        // Ctrl+Shift+Right switches back to tab 2; Ctrl+1 returns to tab 1.
+        send_key(&mut app, NamedKey::ArrowRight, ctrl_shift);
+        send_key(&mut app, NamedKey::Other("1".to_string()), ctrl);
+        send_key(&mut app, NamedKey::Other("a".to_string()), ctrl);
+        assert_eq!(
+            std::mem::take(&mut *captured.lock().expect("capture lock")),
+            b"\x01",
+            "Ctrl+1 should select tab 1 so Ctrl+A reaches tab 1's PTY"
+        );
+
+        // Ctrl+Shift+W on tab 2 closes it without leaking ^W.
+        send_key(&mut app, NamedKey::Other("2".to_string()), ctrl);
+        send_key(&mut app, NamedKey::Other("w".to_string()), ctrl_shift);
+        let titles_after_close = LAST_MENU_TABS.with(|slot| slot.borrow().clone());
+        assert_eq!(
+            titles_after_close.len(),
+            1,
+            "Ctrl+Shift+W should close the second tab, got {titles_after_close:?}"
+        );
+
+        // Ctrl+F opens search and Escape closes it without leaking bytes to the PTY.
+        send_key(&mut app, NamedKey::Other("f".to_string()), ctrl);
+        send_key(&mut app, NamedKey::Escape, Modifiers::default());
+        assert!(
+            captured.lock().expect("capture lock").is_empty(),
+            "Ctrl+F and Escape while searching must not leak bytes to the PTY"
+        );
+
+        // Ctrl+, opens settings and a second Ctrl+, dismisses it without leaking bytes.
+        send_key(&mut app, NamedKey::Other(",".to_string()), ctrl);
+        send_key(&mut app, NamedKey::Other(",".to_string()), ctrl);
+        assert!(
+            captured.lock().expect("capture lock").is_empty(),
+            "Ctrl+, toggling settings must not leak bytes to the PTY"
+        );
+
+        // Ctrl+=, Ctrl+Shift+=, Ctrl+-, Ctrl+0 trigger zoom without leaking bytes.
+        send_key(&mut app, NamedKey::Other("=".to_string()), ctrl);
+        send_key(&mut app, NamedKey::Other("=".to_string()), ctrl_shift);
+        send_key(&mut app, NamedKey::Other("-".to_string()), ctrl);
+        send_key(&mut app, NamedKey::Other("0".to_string()), ctrl);
+        assert!(
+            captured.lock().expect("capture lock").is_empty(),
+            "Zoom shortcuts must not leak bytes to the PTY"
+        );
+    }
+
+    #[test]
+    fn tab_title_store_refreshes_cwd_titles_when_toggling_unix_paths() {
+        let (session, _) = TerminalSession::for_test_capture(10, 40);
+        session.with_terminal_mut(|t| t.feed(b"\x1b]9;9;D:\\Work\\saltty\\\x07"));
+
+        let mut store = TabTitleStore {
+            entries: vec![TabTitleEntry {
+                id: 1,
+                title: "~".to_string(),
+                session,
+                synced_title_version: 0,
+                synced_signal_version: 0,
+                closing: false,
+                attention: false,
+                progress: None,
+            }],
+            maximized: false,
+            unix_paths: false,
+        };
+
+        assert!(store.sync_titles());
+        assert_eq!(store.title_for(1), Some("D:\\Work\\saltty"));
+
+        assert!(store.set_unix_paths(true));
+        assert_eq!(store.title_for(1), Some("D:/Work/saltty"));
+
+        assert!(store.set_unix_paths(false));
+        assert_eq!(store.title_for(1), Some("D:\\Work\\saltty"));
+    }
+
+    #[test]
+    fn os_close_request_shows_confirmation_dialog_instead_of_closing_immediately() {
+        use aimer::quiver::windows::host::{Request, WindowCommand, drain};
+        use aimer::quiver::winit::dpi::PhysicalPosition;
+        use aimer::quiver::winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+
+        const CLOSE_WINDOW_BUTTON: (f64, f64) = (642.0, 447.0);
+
+        let (session, _) = TerminalSession::for_test_capture(24, 80);
+        let mut shell = SalttyShell::new(24, 80);
+        shell.initial_tab = Some((session, "~".to_string()));
+        let mut app = AimerApp::start_headless(shell);
+        app.render_frame();
+        drain();
+
+        // Sending an OS CloseRequested (Alt+F4 / taskbar Close) must hold the window open
+        // and present CloseConfirmModal rather than exiting or dispatching WindowCommand::Close.
+        app.send_window_event(WindowEvent::CloseRequested);
+        assert!(
+            !app.is_exit_requested(),
+            "CloseRequested must be held back while SalttyShell is subscribed"
+        );
+        app.render_frame();
+        app.render_frame();
+        assert_eq!(
+            drain()
+                .into_iter()
+                .filter(|r| matches!(r, Request::Command(_, WindowCommand::Close)))
+                .count(),
+            0
+        );
+
+        // Confirming "Close Window" dispatches WindowCommand::Close.
+        let device_id = DeviceId::dummy();
+        app.send_window_event(WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(CLOSE_WINDOW_BUTTON.0, CLOSE_WINDOW_BUTTON.1),
+        });
+        for state in [ElementState::Pressed, ElementState::Released] {
+            app.send_window_event(WindowEvent::MouseInput {
+                device_id,
+                state,
+                button: MouseButton::Left,
+            });
+        }
+        app.render_frame();
+        app.render_frame();
+        assert_eq!(
+            drain()
+                .into_iter()
+                .filter(|r| matches!(r, Request::Command(_, WindowCommand::Close)))
+                .count(),
+            1
+        );
     }
 }

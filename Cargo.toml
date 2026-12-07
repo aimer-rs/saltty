@@ -7,7 +7,7 @@ edition = "2024"
 path = "src/main.rs"
 
 # uncomment this for smaller binary when build the app
-crate-type = [ "cdylib", "staticlib"]
+crate-type = [ "cdylib", "staticlib", "rlib"]
 
 
 [features]

@@ -20,6 +20,8 @@ use super::palette::TerminalTheme;
 use super::tab_badge::TabBadge;
 use super::tab_bar::{TabBar, TabBarItem, tab_bar_entrance_presentation, tab_pulse_presentation};
 use super::tab_signals::SignalTab;
+#[cfg(target_os = "windows")]
+use super::window_controls::WindowCaptionButtons;
 
 #[derive(Clone)]
 pub(super) struct TabTitleEntry {
@@ -51,6 +53,8 @@ struct Drained {
 #[derive(Clone, Default)]
 pub(super) struct TabTitleStore {
     pub(super) entries: Vec<TabTitleEntry>,
+    pub(super) maximized: bool,
+    pub(super) unix_paths: bool,
 }
 
 impl TabTitleStore {
@@ -73,13 +77,42 @@ impl TabTitleStore {
     /// Synchronizes cached titles from every open tab's terminal session.
     pub(super) fn sync_titles(&mut self) -> bool {
         let mut changed = false;
+        let unix_paths = self.unix_paths;
         for entry in &mut self.entries {
             if entry.closing {
                 continue;
             }
             let ver = entry.session.title_version();
             if ver != entry.synced_title_version {
-                let title = entry.session.with_terminal(|t| t.title().to_string());
+                let title = entry
+                    .session
+                    .with_terminal(|t| t.tab_title_with_unix_paths(unix_paths));
+                entry.synced_title_version = ver;
+                if entry.title != title {
+                    entry.title = title;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Updates Unix-style path rendering and immediately refreshes every open tab's cached title.
+    pub(super) fn set_unix_paths(&mut self, unix_paths: bool) -> bool {
+        if self.unix_paths == unix_paths {
+            return false;
+        }
+        self.unix_paths = unix_paths;
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.closing {
+                continue;
+            }
+            let ver = entry.session.title_version();
+            if ver > 0 {
+                let title = entry
+                    .session
+                    .with_terminal(|t| t.tab_title_with_unix_paths(unix_paths));
                 entry.synced_title_version = ver;
                 if entry.title != title {
                     entry.title = title;
@@ -160,6 +193,8 @@ pub(super) struct ShellTabBar {
     pub(super) on_notification_select: Rc<dyn Fn(u64)>,
     pub(super) on_reorder: Rc<dyn Fn(usize, usize)>,
     pub(super) on_close_finished: Rc<dyn Fn(u64)>,
+    #[cfg(target_os = "windows")]
+    pub(super) on_close_window: Rc<dyn Fn()>,
 }
 
 impl ShellTabBar {
@@ -209,6 +244,7 @@ impl ShellTabBar {
             let desk = needs_notifier.borrow();
             let window = needs_window.get().unwrap_or(WindowId::MAIN);
             store.has_pending_updates()
+                || store.maximized != window.is_maximized()
                 || desk.has_pending_clicks()
                 || (desk.has_expired(Instant::now()))
                 || (window.is_focused() && active_id.is_some_and(|id| store.has_attention(id)))
@@ -218,6 +254,13 @@ impl ShellTabBar {
             // Watched: the selected tab of the window that has the keyboard.
             let watched_id = active_id.filter(|_| current_window.is_focused());
             let target = |tab_id| NotificationTarget { window_id: current_window, tab_id };
+
+            let now_maximized = current_window.is_maximized();
+            if update_handle.read().maximized != now_maximized {
+                update_handle.update(|store| {
+                    store.maximized = now_maximized;
+                });
+            }
 
             if update_handle.read().has_pending_updates() {
                 let mut drained = Vec::new();
@@ -303,8 +346,26 @@ impl ShellTabBar {
                 tab_pulse_presentation(progress, tab_rect, child_size)
             });
 
-        SizedBox::new().height(40.0).child(
-            Stack::new().children([animated_bar.boxed(), animated_pulse.boxed()]),
-        )
+        #[cfg(target_os = "windows")]
+        let on_close_window = Rc::clone(&self.on_close_window);
+        #[cfg(target_os = "windows")]
+        let stack_children = [
+            animated_bar.boxed(),
+            animated_pulse.boxed(),
+            Positioned::new()
+                .top(0.0)
+                .right(0.0)
+                .child(
+                    WindowCaptionButtons::new(Rc::clone(&self.window_id))
+                        .on_close(move || on_close_window()),
+                )
+                .boxed(),
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let stack_children = [animated_bar.boxed(), animated_pulse.boxed()];
+
+        SizedBox::new()
+            .height(40.0)
+            .child(Stack::new().children(stack_children))
     }
 }

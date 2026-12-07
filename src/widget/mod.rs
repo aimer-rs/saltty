@@ -14,6 +14,7 @@ pub(crate) mod tab_signals;
 pub mod terminal_view;
 pub(crate) mod tui_scroll;
 pub(crate) mod tui_shift;
+pub mod window_controls;
 
 pub use app_shell::SalttyShell;
 pub use close_confirm_modal::CloseConfirmModal;

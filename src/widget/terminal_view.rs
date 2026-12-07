@@ -17,6 +17,7 @@ use aimer::events::element::{
     ElementEvent, KeyAction, Modifiers as AimerModifiers, NamedKey,
 };
 use aimer::events::pointer::{PointerButton, note_scroll_used};
+use aimer::shortcut::{ChordMods, Key as ShortcutKey, KeyChord};
 use aimer::venus::{TaskId, Venus};
 use aimer::{
     AnyElement, BuildContext, Drawable, Element, EventElement, EventResult, EventTreeRole,
@@ -25,6 +26,9 @@ use aimer::{
 };
 
 use crate::pty::TerminalSession;
+use crate::terminal::path_display::{
+    mark_row_windows_path_slashes, should_translate_terminal_slash, translate_terminal_slash_text,
+};
 use crate::terminal::{
     CellFlags, CellStyle, CursorShape, GridPos, Modifiers, MouseAction, MouseButton, MouseMode,
     SearchMatch, Selection, SelectionMode, TermColor, TermKey, TerminalEvent, encode_mouse,
@@ -49,7 +53,9 @@ pub struct TerminalView {
     padding_top: Option<f32>,
     show_title_in_inset: bool,
     handle_zoom_locally: bool,
+    passthrough_shortcuts: Arc<[KeyChord]>,
     scroll_settings: ScrollSettings,
+    unix_paths: bool,
     auto_focus: bool,
     focus_node: Option<FocusNode>,
     drop_hovered: bool,
@@ -73,7 +79,9 @@ impl TerminalView {
             padding_top: None,
             show_title_in_inset: false,
             handle_zoom_locally: true,
+            passthrough_shortcuts: Arc::from([]),
             scroll_settings: ScrollSettings::default(),
+            unix_paths: false,
             auto_focus: true,
             focus_node: None,
             drop_hovered: false,
@@ -135,9 +143,28 @@ impl TerminalView {
         self
     }
 
+    /// Registers key chords that should bubble out of `TerminalView` to enclosing
+    /// `Shortcuts` scopes instead of being forwarded to the PTY.
+    ///
+    /// On Apple platforms `Cmd` chords already bubble automatically (except copy, paste,
+    /// and local zoom). On Windows and Linux, `Ctrl`-based shortcuts overlap with terminal
+    /// control keys, so a host shell passes its bound chords here to let them reach its
+    /// `Shortcuts` scope while keeping all other `Ctrl` keys flowing to the PTY.
+    pub fn passthrough_shortcuts(mut self, chords: impl Into<Arc<[KeyChord]>>) -> Self {
+        self.passthrough_shortcuts = chords.into();
+        self
+    }
+
     /// Configures scroll behavior (pixel-smooth vs line-stepped and speed multiplier).
     pub fn scroll_settings(mut self, settings: ScrollSettings) -> Self {
         self.scroll_settings = settings;
+        self
+    }
+
+    /// Renders Windows-style paths with forward slashes (`/`) for display only without
+    /// modifying the underlying terminal grid, copied text, or PTY stream (`false` by default).
+    pub fn unix_paths(mut self, enabled: bool) -> Self {
+        self.unix_paths = enabled;
         self
     }
 
@@ -216,7 +243,10 @@ struct TerminalViewElement {
     padding_top: f32,
     show_title_in_inset: bool,
     handle_zoom_locally: bool,
+    passthrough_shortcuts: Arc<[KeyChord]>,
     scroll_settings: ScrollSettings,
+    unix_paths: bool,
+    last_painted_unix_paths: StdCell<bool>,
     drop_hovered: bool,
     last_painted_drop_hovered: StdCell<bool>,
     on_title_change: Option<Rc<dyn Fn(String)>>,
@@ -292,7 +322,10 @@ impl TerminalViewElement {
             padding_top: top_pad,
             show_title_in_inset: widget.show_title_in_inset,
             handle_zoom_locally: widget.handle_zoom_locally,
+            passthrough_shortcuts: widget.passthrough_shortcuts,
             scroll_settings: widget.scroll_settings,
+            unix_paths: widget.unix_paths,
+            last_painted_unix_paths: StdCell::new(false),
             drop_hovered: widget.drop_hovered,
             last_painted_drop_hovered: StdCell::new(false),
             on_title_change: widget.on_title_change,
@@ -330,6 +363,33 @@ impl TerminalViewElement {
             tui_scroll: RefCell::new(TuiScrollAnim::new()),
             last_painted_tui_slide_px: StdCell::new(0.0),
         }
+    }
+
+    fn should_passthrough_key(&self, key: &NamedKey, modifiers: AimerModifiers) -> bool {
+        if cfg!(target_vendor = "apple") && modifiers.meta {
+            return true;
+        }
+        if self.passthrough_shortcuts.is_empty() {
+            return false;
+        }
+        KeyChord::from_event(key, &modifiers)
+            .is_some_and(|chord| self.passthrough_shortcuts.contains(&chord))
+    }
+
+    fn should_passthrough_char(&self, ch: char, modifiers: AimerModifiers) -> bool {
+        if cfg!(target_vendor = "apple") && modifiers.meta {
+            return true;
+        }
+        if self.passthrough_shortcuts.is_empty() {
+            return false;
+        }
+        let key = if ch == ' ' {
+            ShortcutKey::Space
+        } else {
+            ShortcutKey::Char(ch.to_lowercase().next().unwrap_or(ch))
+        };
+        let chord = KeyChord::new(ChordMods::from_event(&modifiers), key);
+        self.passthrough_shortcuts.contains(&chord)
     }
 
     fn apply_zoom(&self, action: ZoomAction) -> bool {
@@ -491,6 +551,13 @@ impl TerminalViewElement {
         Some((row.min(rows - 1), col.min(cols - 1)))
     }
 
+    /// Foreground weight (out of 255) kept when blending `CellFlags::DIM` (SGR 2) toward `bg`.
+    ///
+    /// Blending RGB toward `bg` in sRGB space (instead of lowering alpha) avoids linear-space
+    /// gamma lift on GPU text backends and makes bright dim styles such as PowerShell PSReadLine's
+    /// `\x1b[97;2;3m` inline predictions clearly dimmer than normal foreground text.
+    const DIM_FG_WEIGHT: u16 = 128;
+
     fn resolve_cell_colors(&self, style: CellStyle) -> ([u8; 4], [u8; 4], bool) {
         let mut fg = self.theme.resolve(style.fg, true);
         let mut bg = self.theme.resolve(style.bg, false);
@@ -501,7 +568,11 @@ impl TerminalViewElement {
             has_bg = true;
         }
         if style.flags.contains(CellFlags::DIM) {
-            fg[3] = ((fg[3] as u16 * 170) / 255) as u8;
+            let fg_w = Self::DIM_FG_WEIGHT;
+            let bg_w = 255 - fg_w;
+            for ch in 0..3 {
+                fg[ch] = ((fg[ch] as u16 * fg_w + bg[ch] as u16 * bg_w + 127) / 255) as u8;
+            }
         }
         if style.flags.contains(CellFlags::HIDDEN) {
             fg[3] = 0;
@@ -649,6 +720,7 @@ impl Drawable for TerminalViewElement {
             || self.font_ver.get() != self.last_painted_font_ver.get()
             || self.blink_visible.get() != self.last_painted_cursor_vis.get()
             || self.drop_hovered != self.last_painted_drop_hovered.get()
+            || self.unix_paths != self.last_painted_unix_paths.get()
             || (self.scroll_sub_px.get() - self.last_painted_scroll_sub_px.get()).abs() > 1e-4
             || self.tui_scroll.borrow().is_sliding()
             || self.last_painted_tui_slide_px.get() != 0.0
@@ -675,14 +747,20 @@ impl Drawable for TerminalViewElement {
 
         // Reusable run buffer avoids per-run heap allocations while coalescing styled spans.
         let mut run_text = String::with_capacity(128);
+        // Lazy scratch buffers for render-only Unix path display (untouched unless enabled and `\` appears).
+        let mut row_chars: Vec<char> = Vec::new();
+        let mut row_cell_indices: Vec<usize> = Vec::new();
+        let mut row_char_mask: Vec<bool> = Vec::new();
+        let mut row_slash_mask: Vec<bool> = Vec::new();
 
         let gen_now = self.session.generation();
         let mut painted_gen = gen_now;
         self.session.with_terminal_mut(|term| {
             // Optional title label next to macOS traffic lights in standalone mode.
             if self.show_title_in_inset && self.padding_top >= 28.0 {
-                let label = if !term.title().is_empty() {
-                    term.title()
+                let tab_title = term.tab_title_with_unix_paths(self.unix_paths);
+                let label = if !tab_title.is_empty() {
+                    tab_title.as_str()
                 } else {
                     "Saltty"
                 };
@@ -732,6 +810,15 @@ impl Drawable for TerminalViewElement {
 
             let mut paint_row = |row: &crate::terminal::Row, abs_row: usize, y: f32| {
                 let cells = row.cells();
+                let has_unix_slashes = self.unix_paths
+                    && mark_row_windows_path_slashes(
+                        cells,
+                        cols,
+                        &mut row_chars,
+                        &mut row_cell_indices,
+                        &mut row_char_mask,
+                        &mut row_slash_mask,
+                    );
                 let mut c = 0usize;
 
                 while c < cols && c < cells.len() {
@@ -758,7 +845,14 @@ impl Drawable for TerminalViewElement {
                         {
                             break;
                         }
-                        run_text.push(cell.c);
+                        let ch = if has_unix_slashes
+                            && row_slash_mask.get(c).copied().unwrap_or(false)
+                        {
+                            '/'
+                        } else {
+                            cell.c
+                        };
+                        run_text.push(ch);
                         c += if cell.style.flags.is_wide() { 2 } else { 1 };
                     }
 
@@ -1023,6 +1117,7 @@ impl Drawable for TerminalViewElement {
         self.last_painted_font_ver.set(self.font_ver.get());
         self.last_painted_cursor_vis.set(self.blink_visible.get());
         self.last_painted_drop_hovered.set(self.drop_hovered);
+        self.last_painted_unix_paths.set(self.unix_paths);
     }
 }
 
@@ -1433,7 +1528,11 @@ impl EventElement for TerminalViewElement {
                 let is_copy = if cfg!(target_vendor = "apple") {
                     modifiers.meta && (*ch == 'c' || *ch == 'C')
                 } else {
-                    modifiers.ctrl && modifiers.shift && (*ch == 'c' || *ch == 'C')
+                    modifiers.ctrl
+                        && modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.meta
+                        && (*ch == 'c' || *ch == 'C')
                 };
                 if is_copy {
                     if let Some(sel) = *self.selection.borrow() {
@@ -1441,15 +1540,19 @@ impl EventElement for TerminalViewElement {
                         if !text.is_empty() {
                             let _ = aimer::native::clipboard::set_text(&text);
                         }
-                        return EventResult::consumed();
                     }
+                    return EventResult::consumed();
                 }
 
                 // Paste shortcut (Cmd+V on macOS, Ctrl+Shift+V elsewhere).
                 let is_paste = if cfg!(target_vendor = "apple") {
                     modifiers.meta && (*ch == 'v' || *ch == 'V')
                 } else {
-                    modifiers.ctrl && modifiers.shift && (*ch == 'v' || *ch == 'V')
+                    modifiers.ctrl
+                        && modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.meta
+                        && (*ch == 'v' || *ch == 'V')
                 };
                 if is_paste {
                     if let Ok(text) = aimer::native::clipboard::get_text() {
@@ -1459,18 +1562,30 @@ impl EventElement for TerminalViewElement {
                         self.session.mark_dirty();
                         return EventResult::consumed().with_redraw();
                     }
+                    return EventResult::consumed();
                 }
 
-                // Let other OS command shortcuts pass through on macOS.
-                if cfg!(target_vendor = "apple") && modifiers.meta {
+                // Let OS / host shortcuts bubble up to enclosing `Shortcuts` scopes.
+                if self.should_passthrough_char(*ch, *modifiers) {
                     return EventResult::ignored();
                 }
                 self.clear_selection();
                 self.reset_cursor_blink();
                 self.reset_viewport();
+                let ch_to_send = if self.unix_paths
+                    && *ch == '/'
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.meta
+                    && self.session.with_terminal(should_translate_terminal_slash)
+                {
+                    '\\'
+                } else {
+                    *ch
+                };
                 let _ = self
                     .session
-                    .send_key(TermKey::Char(*ch), convert_modifiers(*modifiers));
+                    .send_key(TermKey::Char(ch_to_send), convert_modifiers(*modifiers));
                 EventResult::consumed().with_redraw()
             }
             ElementEvent::TextInput {
@@ -1487,7 +1602,19 @@ impl EventElement for TerminalViewElement {
                 self.clear_selection();
                 self.reset_cursor_blink();
                 self.reset_viewport();
-                let _ = self.session.write_bytes(text.as_bytes());
+                if self.unix_paths
+                    && text.contains('/')
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.meta
+                {
+                    let translated = self
+                        .session
+                        .with_terminal(|t| translate_terminal_slash_text(t, text).into_owned());
+                    let _ = self.session.write_bytes(translated.as_bytes());
+                } else {
+                    let _ = self.session.write_bytes(text.as_bytes());
+                }
                 EventResult::consumed().with_redraw()
             }
             ElementEvent::KeyInput {
@@ -1516,7 +1643,11 @@ impl EventElement for TerminalViewElement {
                         let is_copy = if cfg!(target_vendor = "apple") {
                             modifiers.meta && (ch == 'c' || ch == 'C')
                         } else {
-                            modifiers.ctrl && modifiers.shift && (ch == 'c' || ch == 'C')
+                            modifiers.ctrl
+                                && modifiers.shift
+                                && !modifiers.alt
+                                && !modifiers.meta
+                                && (ch == 'c' || ch == 'C')
                         };
                         if is_copy {
                             if let Some(sel) = *self.selection.borrow() {
@@ -1525,14 +1656,18 @@ impl EventElement for TerminalViewElement {
                                 if !text.is_empty() {
                                     let _ = aimer::native::clipboard::set_text(&text);
                                 }
-                                return EventResult::consumed();
                             }
+                            return EventResult::consumed();
                         }
 
                         let is_paste = if cfg!(target_vendor = "apple") {
                             modifiers.meta && (ch == 'v' || ch == 'V')
                         } else {
-                            modifiers.ctrl && modifiers.shift && (ch == 'v' || ch == 'V')
+                            modifiers.ctrl
+                                && modifiers.shift
+                                && !modifiers.alt
+                                && !modifiers.meta
+                                && (ch == 'v' || ch == 'V')
                         };
                         if is_paste {
                             if let Ok(text) = aimer::native::clipboard::get_text() {
@@ -1542,9 +1677,10 @@ impl EventElement for TerminalViewElement {
                                 self.session.mark_dirty();
                                 return EventResult::consumed().with_redraw();
                             }
+                            return EventResult::consumed();
                         }
 
-                        if cfg!(target_vendor = "apple") && modifiers.meta {
+                        if self.should_passthrough_key(key, *modifiers) {
                             return EventResult::ignored();
                         }
 
@@ -1559,8 +1695,9 @@ impl EventElement for TerminalViewElement {
                     }
                 }
 
-                // Let macOS Cmd+<named key> shortcuts (e.g. Cmd+Left, Cmd+Right) bubble up.
-                if cfg!(target_vendor = "apple") && modifiers.meta {
+                // Let OS / host shortcuts (e.g. Cmd+Left on macOS, Ctrl+Shift+Left on Windows)
+                // bubble up to enclosing `Shortcuts` scopes.
+                if self.should_passthrough_key(key, *modifiers) {
                     return EventResult::ignored();
                 }
 
@@ -2234,6 +2371,222 @@ mod tests {
         assert!(
             release_out.starts_with("\x1b[<0;") && release_out.ends_with('m'),
             "expected SGR left release sequence, got {release_out:?}"
+        );
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn ctrl_shift_copy_without_selection_is_consumed_and_does_not_send_sigint() {
+        let (session, captured) = TerminalSession::for_test_capture(10, 40);
+        let elem = TerminalViewElement::from_widget(TerminalView::new(session));
+        let ctrl_shift = AimerModifiers {
+            ctrl: true,
+            shift: true,
+            ..AimerModifiers::default()
+        };
+
+        let key_res = elem.on_event(&ElementEvent::KeyInput {
+            key: NamedKey::Other("c".to_string()),
+            action: KeyAction::Pressed,
+            modifiers: ctrl_shift,
+        });
+        assert!(key_res.is_consumed());
+        assert!(
+            captured.lock().expect("capture lock").is_empty(),
+            "Ctrl+Shift+C with no selection must not leak Ctrl+C (SIGINT) to PTY"
+        );
+
+        let char_res = elem.on_event(&ElementEvent::CharInput {
+            ch: 'C',
+            action: KeyAction::Pressed,
+            modifiers: ctrl_shift,
+        });
+        assert!(char_res.is_consumed());
+        assert!(
+            captured.lock().expect("capture lock").is_empty(),
+            "CharInput Ctrl+Shift+C with no selection must not leak Ctrl+C (SIGINT) to PTY"
+        );
+    }
+
+    #[test]
+    fn passthrough_shortcuts_bubble_while_unbound_ctrl_keys_reach_pty() {
+        let (session, captured) = TerminalSession::for_test_capture(10, 40);
+        let passthrough = [
+            KeyChord::parse("Ctrl+Shift+T").expect("valid chord"),
+            KeyChord::parse("Ctrl+Shift+Left").expect("valid chord"),
+            KeyChord::parse("Ctrl+,").expect("valid chord"),
+        ];
+        let elem = TerminalViewElement::from_widget(
+            TerminalView::new(session).passthrough_shortcuts(passthrough),
+        );
+
+        let ctrl = AimerModifiers {
+            ctrl: true,
+            ..AimerModifiers::default()
+        };
+        let ctrl_shift = AimerModifiers {
+            ctrl: true,
+            shift: true,
+            ..AimerModifiers::default()
+        };
+
+        // Passthrough chords return ignored and write nothing to the PTY.
+        for (key, mods) in [
+            (NamedKey::Other("t".to_string()), ctrl_shift),
+            (NamedKey::ArrowLeft, ctrl_shift),
+            (NamedKey::Other(",".to_string()), ctrl),
+        ] {
+            let res = elem.on_event(&ElementEvent::KeyInput {
+                key,
+                action: KeyAction::Pressed,
+                modifiers: mods,
+            });
+            assert!(!res.is_consumed(), "passthrough shortcut must bubble");
+        }
+        let char_res = elem.on_event(&ElementEvent::CharInput {
+            ch: ',',
+            action: KeyAction::Pressed,
+            modifiers: ctrl,
+        });
+        assert!(!char_res.is_consumed(), "CharInput passthrough shortcut must bubble");
+        assert!(captured.lock().expect("capture lock").is_empty());
+
+        // Non-passthrough Ctrl chords (like Ctrl+T and Ctrl+Left) still reach the PTY.
+        let ctrl_t = elem.on_event(&ElementEvent::KeyInput {
+            key: NamedKey::Other("t".to_string()),
+            action: KeyAction::Pressed,
+            modifiers: ctrl,
+        });
+        assert!(ctrl_t.is_consumed());
+        assert_eq!(
+            std::mem::take(&mut *captured.lock().expect("capture lock")),
+            b"\x14"
+        );
+
+        let ctrl_left = elem.on_event(&ElementEvent::KeyInput {
+            key: NamedKey::ArrowLeft,
+            action: KeyAction::Pressed,
+            modifiers: ctrl,
+        });
+        assert!(ctrl_left.is_consumed());
+        assert_eq!(
+            std::mem::take(&mut *captured.lock().expect("capture lock")),
+            b"\x1b[1;5D"
+        );
+    }
+
+    #[test]
+    fn dim_text_blends_foreground_toward_background() {
+        let (session, _) = TerminalSession::for_test_capture(10, 40);
+        let elem = TerminalViewElement::from_widget(TerminalView::new(session));
+
+        let (normal_fg, normal_bg, _) = elem.resolve_cell_colors(CellStyle::DEFAULT);
+
+        // PowerShell PSReadLine renders inline predictions with `\x1b[97;2;3m`
+        // (bright white + DIM + ITALIC). Its resolved RGB must be clearly dimmer
+        // than normal foreground and keep full alpha so linear-space GPU blending
+        // does not lift it back toward normal brightness.
+        let mut prediction_flags = CellFlags::EMPTY;
+        prediction_flags.insert(CellFlags::DIM);
+        prediction_flags.insert(CellFlags::ITALIC);
+        let prediction_style = CellStyle {
+            fg: TermColor::Indexed(15),
+            bg: TermColor::Default,
+            flags: prediction_flags,
+        };
+        let (pred_fg, pred_bg, _) = elem.resolve_cell_colors(prediction_style);
+        assert_eq!(pred_bg, normal_bg);
+        assert_eq!(pred_fg[3], 255);
+        assert!(
+            pred_fg[0] < normal_fg[0] - 60
+                && pred_fg[1] < normal_fg[1] - 60
+                && pred_fg[2] < normal_fg[2] - 60,
+            "dim bright-white prediction {pred_fg:?} should be clearly dimmer than normal {normal_fg:?}"
+        );
+        assert!(
+            pred_fg[0] > normal_bg[0] + 60,
+            "dim bright-white prediction {pred_fg:?} should remain readable over {normal_bg:?}"
+        );
+
+        // INVERSE | DIM blends the swapped foreground toward the swapped background.
+        let mut inverse_dim = CellFlags::EMPTY;
+        inverse_dim.insert(CellFlags::INVERSE);
+        inverse_dim.insert(CellFlags::DIM);
+        let (inv_fg, inv_bg, has_bg) = elem.resolve_cell_colors(CellStyle {
+            fg: TermColor::Default,
+            bg: TermColor::Default,
+            flags: inverse_dim,
+        });
+        assert!(has_bg);
+        assert_eq!(inv_bg, normal_fg);
+        assert_eq!(inv_fg[3], 255);
+        assert!(inv_fg[0] > normal_bg[0] && inv_fg[0] < normal_fg[0]);
+
+        // HIDDEN must still make foreground transparent even when combined with DIM.
+        let mut hidden_dim = CellFlags::EMPTY;
+        hidden_dim.insert(CellFlags::DIM);
+        hidden_dim.insert(CellFlags::HIDDEN);
+        let (hidden_fg, _, _) = elem.resolve_cell_colors(CellStyle {
+            fg: TermColor::Default,
+            bg: TermColor::Default,
+            flags: hidden_dim,
+        });
+        assert_eq!(hidden_fg[3], 0);
+    }
+
+    #[test]
+    fn unix_paths_mode_is_render_only_and_translates_path_slash_input() {
+        let (session, captured) = TerminalSession::for_test_capture(4, 60);
+        session.with_terminal_mut(|t| t.feed(br"PS C:\Users\lycut> cd ."));
+
+        // Rendering with unix_paths(true) must not mutate the underlying terminal grid.
+        let mut app = AimerApp::start_headless(
+            TerminalView::new(Arc::clone(&session)).unix_paths(true),
+        );
+        app.render_frame();
+        let raw_line = session.with_terminal(|t| {
+            t.screen_row(0).expect("row 0").text_trimmed()
+        });
+        assert_eq!(raw_line, r"PS C:\Users\lycut> cd .");
+
+        // Typing `/` after `cd .` translates to `\` when unix_paths is enabled.
+        let elem = TerminalViewElement::from_widget(
+            TerminalView::new(Arc::clone(&session)).unix_paths(true),
+        );
+        let res = elem.on_event(&ElementEvent::CharInput {
+            ch: '/',
+            action: KeyAction::Pressed,
+            modifiers: AimerModifiers::default(),
+        });
+        assert!(res.is_consumed());
+        assert_eq!(
+            std::mem::take(&mut *captured.lock().expect("capture lock")),
+            b"\\"
+        );
+
+        // TextInput path typing translates path slashes while preserving URLs and flags.
+        let res_text = elem.on_event(&ElementEvent::TextInput {
+            text: "Desktop/saltty https://example.com/a".to_string(),
+            action: KeyAction::Pressed,
+            modifiers: AimerModifiers::default(),
+        });
+        assert!(res_text.is_consumed());
+        assert_eq!(
+            std::mem::take(&mut *captured.lock().expect("capture lock")),
+            br"Desktop\saltty https://example.com/a"
+        );
+
+        // With unix_paths disabled (default), `/` is sent verbatim.
+        let native_elem = TerminalViewElement::from_widget(TerminalView::new(session));
+        let res_native = native_elem.on_event(&ElementEvent::CharInput {
+            ch: '/',
+            action: KeyAction::Pressed,
+            modifiers: AimerModifiers::default(),
+        });
+        assert!(res_native.is_consumed());
+        assert_eq!(
+            std::mem::take(&mut *captured.lock().expect("capture lock")),
+            b"/"
         );
     }
 }

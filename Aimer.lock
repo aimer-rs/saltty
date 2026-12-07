@@ -7,6 +7,10 @@ version = 1
 input = "e769597416362610a1713d85bbaa3ad95b9f1ca0fe92fab5a479dbfa2b51ce83"
 output = "04e38ae0806633ea127bfb8a189a8f605f2be3cc62f835ea7d910d086ac67fe8"
 
+[steps."icons:windows"]
+input = "a38cd28a260d7268be66f35356ba2bfdf6191636d0583e9ee9d48e07df0da42d"
+output = "3a3eba68cff48c2bb81e2f49e88b39cf5bb0b277cfcba1034795c51ac5477b81"
+
 [steps."sync:builds/macos/saltty/Info.plist"]
 input = "658c9b459fd2fcf113dd0ea869ba7ccbb2fd35ca690d3ce34e11b6d27d97ae88"
 output = "9895ccdaf3ed29c623ba5506d623e096e53204339f1a6cdde338a80063ad416a"

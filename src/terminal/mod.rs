@@ -9,6 +9,7 @@ pub mod input;
 pub mod modes;
 mod notify;
 mod parser;
+pub mod path_display;
 pub mod search;
 pub mod selection;
 
@@ -24,6 +25,7 @@ pub use notify::{
     activation_report, alive_report, close_report,
 };
 pub use parser::TerminalEvent;
+pub use path_display::{format_path_unix, rewrite_windows_paths_in_str};
 pub use search::{SearchMatch, url_at_col};
 pub use selection::{GridPos, Selection, SelectionMode, word_bounds_at};
 
@@ -97,7 +99,49 @@ impl Terminal {
         &self.state.title
     }
 
-    /// Monotonically increasing counter bumped whenever the terminal title changes via OSC 0/2.
+    /// Display title for tabs and window chrome: returns the active program's `OSC 0/2`
+    /// title when set, or falls back to the formatted current working directory (`OSC 7` /
+    /// `OSC 9;9`) when idle or when Windows ConPTY has only reported the shell executable path.
+    pub fn tab_title(&self) -> String {
+        self.tab_title_with_unix_paths(false)
+    }
+
+    /// Same as [`Self::tab_title`], optionally rendering Windows path separators (`\`) as
+    /// Unix-style forward slashes (`/`) for display only.
+    pub fn tab_title_with_unix_paths(&self, unix_paths: bool) -> String {
+        let home = std::env::var("USERPROFILE")
+            .ok()
+            .or_else(|| std::env::var("HOME").ok());
+        self.tab_title_with_home(home.as_deref(), unix_paths)
+    }
+
+    fn tab_title_with_home(&self, home: Option<&str>, unix_paths: bool) -> String {
+        let raw_title = self.state.title.as_str();
+        if !raw_title.is_empty() && !is_default_shell_executable_title(raw_title) {
+            return if unix_paths {
+                rewrite_windows_paths_in_str(raw_title)
+            } else {
+                raw_title.to_string()
+            };
+        }
+        if let Some(cwd) = self.state.cwd.as_deref() {
+            let formatted = format_cwd_for_title(cwd, home);
+            if !formatted.is_empty() {
+                return if unix_paths {
+                    format_path_unix(&formatted)
+                } else {
+                    formatted
+                };
+            }
+        }
+        if unix_paths {
+            rewrite_windows_paths_in_str(raw_title)
+        } else {
+            raw_title.to_string()
+        }
+    }
+
+    /// Monotonically increasing counter bumped whenever the terminal title or CWD changes.
     #[inline]
     pub fn title_version(&self) -> u64 {
         self.state.title_version
@@ -116,7 +160,7 @@ impl Terminal {
         self.state.notify.progress()
     }
 
-    /// Current working directory reported via OSC 7, if any.
+    /// Current working directory reported via OSC 7 or OSC 9;9, if any.
     #[inline]
     pub fn cwd(&self) -> Option<&str> {
         self.state.cwd.as_deref()
@@ -268,6 +312,110 @@ impl Terminal {
     }
 }
 
+/// Returns `true` when `title` is a bare Windows shell executable path emitted by ConPTY
+/// (e.g. `C:\Program Files\PowerShell\7\pwsh.exe`), which should yield to the current directory
+/// when nothing else is running.
+fn is_default_shell_executable_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let file_name = lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(lower.as_str());
+    matches!(file_name, "pwsh.exe" | "powershell.exe" | "cmd.exe")
+}
+
+/// Formats an `OSC 7` (`file://...`) or `OSC 9;9` directory path for display in a tab,
+/// abbreviating the user's home directory to `~`.
+fn format_cwd_for_title(raw_cwd: &str, home: Option<&str>) -> String {
+    let mut path = if let Some(rest) = raw_cwd.strip_prefix("file://") {
+        let path_part = match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => return String::new(),
+        };
+        let decoded = percent_decode_utf8(path_part);
+        // Windows `file:///C:/...` URIs include a leading slash before the drive letter.
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            decoded[1..].replace('/', "\\")
+        } else {
+            decoded
+        }
+    } else {
+        raw_cwd.trim().to_string()
+    };
+
+    // Strip trailing slashes except for root paths (`/` or `C:\`).
+    while path.len() > 1 && (path.ends_with('/') || path.ends_with('\\')) {
+        let bytes = path.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        path.pop();
+    }
+
+    if let Some(home_raw) = home {
+        let home_clean = home_raw.trim_end_matches(['/', '\\']);
+        if !home_clean.is_empty() {
+            let is_windows_path = path.as_bytes().get(1) == Some(&b':')
+                || home_clean.as_bytes().get(1) == Some(&b':');
+            let matches_home = if is_windows_path {
+                path.eq_ignore_ascii_case(home_clean)
+            } else {
+                path == home_clean
+            };
+            if matches_home {
+                return "~".to_string();
+            }
+            if path.len() > home_clean.len() {
+                let prefix_matches = if is_windows_path {
+                    path.get(..home_clean.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(home_clean))
+                } else {
+                    path.starts_with(home_clean)
+                };
+                let next_sep = path.as_bytes().get(home_clean.len()).copied();
+                if prefix_matches && matches!(next_sep, Some(b'/' | b'\\')) {
+                    return format!("~{}", &path[home_clean.len()..]);
+                }
+            }
+        }
+    }
+
+    path
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +562,95 @@ mod tests {
                 TerminalEvent::Bell,
             ]
         );
+    }
+
+    #[test]
+    fn osc_9_9_sets_cwd_and_drives_tab_title_when_idle() {
+        let mut term = Terminal::new(3, 20);
+        // ConPTY initially sets OSC 0 to the PowerShell executable path.
+        term.feed(b"\x1b]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07");
+        let ver_before = term.title_version();
+
+        // Prompt emits OSC 9;9 with the user's home directory -> displays "~" and bumps version.
+        term.feed(b"\x1b]9;9;C:\\Users\\lycut\x07");
+        assert_eq!(term.cwd(), Some("C:\\Users\\lycut"));
+        assert!(term.title_version() > ver_before);
+        assert_eq!(term.tab_title_with_home(Some("C:\\Users\\lycut"), false), "~");
+        assert_eq!(term.tab_title_with_home(Some("C:\\Users\\lycut"), true), "~");
+
+        // Changing directory updates tab title to home-abbreviated path.
+        term.feed(b"\x1b]9;9;C:\\Users\\lycut\\Desktop\\saltty\\\x07");
+        assert_eq!(
+            term.tab_title_with_home(Some("C:\\Users\\lycut"), false),
+            "~\\Desktop\\saltty"
+        );
+        assert_eq!(
+            term.tab_title_with_home(Some("C:\\Users\\lycut"), true),
+            "~/Desktop/saltty"
+        );
+
+        // Non-home drive path with spaces converts cleanly when unix_paths is enabled.
+        term.feed(b"\x1b]9;9;D:\\Work\\my app\\\x07");
+        assert_eq!(
+            term.tab_title_with_home(Some("C:\\Users\\lycut"), false),
+            "D:\\Work\\my app"
+        );
+        assert_eq!(
+            term.tab_title_with_home(Some("C:\\Users\\lycut"), true),
+            "D:/Work/my app"
+        );
+
+        // A running program setting OSC 2 takes precedence over CWD, and unix_paths rewrites
+        // Windows paths inside it without altering normal titles.
+        term.feed(b"\x1b]2;claude\x07");
+        assert_eq!(term.tab_title_with_home(Some("C:\\Users\\lycut"), false), "claude");
+        assert_eq!(term.tab_title_with_home(Some("C:\\Users\\lycut"), true), "claude");
+
+        term.feed(b"\x1b]2;vim C:\\Users\\lycut\\app.rs\x07");
+        assert_eq!(
+            term.tab_title_with_home(Some("C:\\Users\\lycut"), false),
+            "vim C:\\Users\\lycut\\app.rs"
+        );
+        assert_eq!(
+            term.tab_title_with_home(Some("C:\\Users\\lycut"), true),
+            "vim C:/Users/lycut/app.rs"
+        );
+
+        // Returning to idle prompt clears OSC 2 -> falls back to current directory again.
+        term.feed(b"\x1b]2;\x07");
+        assert_eq!(
+            term.tab_title_with_home(Some("C:\\Users\\lycut"), false),
+            "D:\\Work\\my app"
+        );
+        assert_eq!(
+            term.tab_title_with_home(Some("C:\\Users\\lycut"), true),
+            "D:/Work/my app"
+        );
+
+        // OSC 9;9 must not emit a desktop notification.
+        assert!(term.take_signals().is_empty());
+    }
+
+    #[test]
+    fn osc_7_file_uri_formats_cwd_for_tab_title_on_unix_and_windows() {
+        assert_eq!(
+            format_cwd_for_title("file://mac.local/Users/me", Some("/Users/me")),
+            "~"
+        );
+        assert_eq!(
+            format_cwd_for_title("file://mac.local/Users/me/my%20app/", Some("/Users/me")),
+            "~/my app"
+        );
+        assert_eq!(
+            format_cwd_for_title("file:///C:/Users/lycut/Desktop/saltty", Some("C:\\Users\\lycut")),
+            "~\\Desktop\\saltty"
+        );
+        assert_eq!(
+            format_cwd_for_title("D:\\Work\\repo\\", Some("C:\\Users\\lycut")),
+            "D:\\Work\\repo"
+        );
+        assert_eq!(format_cwd_for_title("C:\\", Some("C:\\Users\\lycut")), "C:\\");
+        assert_eq!(format_cwd_for_title("/", Some("/Users/me")), "/");
     }
 
     #[test]

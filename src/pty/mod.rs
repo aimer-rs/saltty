@@ -21,7 +21,8 @@ use crate::terminal::{
 pub struct PtyConfig {
     pub rows: usize,
     pub cols: usize,
-    /// Optional executable path. Defaults to `$SHELL` (Unix) or `COMSPEC`/`powershell.exe` (Windows).
+    /// Optional executable path. Defaults to `$SHELL` (Unix) or PowerShell (`pwsh.exe` when
+    /// available on `PATH`, otherwise `powershell.exe`) on Windows.
     pub program: Option<String>,
     /// Arguments passed to the spawned program.
     pub args: Vec<String>,
@@ -50,13 +51,32 @@ impl PtyConfig {
         }
         #[cfg(windows)]
         {
-            std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_string())
+            let path = std::env::var_os("PATH");
+            let dirs = path
+                .as_deref()
+                .map(std::env::split_paths)
+                .into_iter()
+                .flatten();
+            resolve_windows_default_shell_in_paths(dirs)
         }
         #[cfg(not(windows))]
         {
             std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
         }
     }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_default_shell_in_paths(paths: impl IntoIterator<Item = PathBuf>) -> String {
+    for dir in paths {
+        let candidate = dir.join("pwsh.exe");
+        if candidate.is_file() {
+            if let Some(resolved) = candidate.to_str() {
+                return resolved.to_string();
+            }
+        }
+    }
+    "powershell.exe".to_string()
 }
 
 /// Errors produced by PTY creation, I/O, or resizing.
@@ -123,7 +143,28 @@ impl TerminalSession {
             })
             .map_err(|e| PtyError::Open(e.to_string()))?;
 
-        let mut cmd = CommandBuilder::new(config.resolve_program());
+        let resolved_program = config.resolve_program();
+        let mut cmd = CommandBuilder::new(&resolved_program);
+        #[cfg(windows)]
+        if config.program.is_none() && config.args.is_empty() {
+            // Wrap the active PowerShell prompt (preserving `$PROFILE`, `$?`, and `$LASTEXITCODE`)
+            // so returning to an idle prompt clears stale program titles and reports CWD via OSC 9;9.
+            const POWERSHELL_PROMPT_HOOK: &str = concat!(
+                "$global:__saltty_orig_prompt = $function:prompt; ",
+                "function global:prompt { ",
+                "$o = & $global:__saltty_orig_prompt; ",
+                "$l = $executionContext.SessionState.Path.CurrentLocation; ",
+                "$t = [char]27 + ']2;' + [char]7; ",
+                "if ($l.Provider.Name -eq 'FileSystem') { ",
+                "$t + [char]27 + ']9;9;' + $l.ProviderPath + [char]7 + $o ",
+                "} else { $t + $o } ",
+                "}"
+            );
+            cmd.arg("-NoLogo");
+            cmd.arg("-NoExit");
+            cmd.arg("-Command");
+            cmd.arg(POWERSHELL_PROMPT_HOOK);
+        }
         for arg in &config.args {
             cmd.arg(arg);
         }
@@ -370,24 +411,44 @@ impl TerminalSession {
     /// Returns `true` if a child foreground process (other than the idle shell itself)
     /// is currently attached to the PTY.
     pub fn has_running_foreground_process(&self) -> bool {
-        self.foreground_process_pid().is_some()
+        #[cfg(windows)]
+        {
+            self.windows_foreground_child().is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            self.foreground_process_pid().is_some()
+        }
     }
 
     /// Returns the name of the foreground process currently attached to the PTY,
     /// or `None` when the shell is idle or the process name cannot be resolved.
     pub fn foreground_process_name(&self) -> Option<String> {
-        let pid = self.foreground_process_pid()?;
+        #[cfg(windows)]
+        {
+            self.windows_foreground_child().map(|(_, name)| name)
+        }
         #[cfg(unix)]
         {
+            let pid = self.foreground_process_pid()?;
             process_name_for_pid(pid)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
-            let _ = pid;
             None
         }
     }
 
+    #[cfg(windows)]
+    fn windows_foreground_child(&self) -> Option<(u32, String)> {
+        if !self.is_running() {
+            return None;
+        }
+        let shell_pid = self.child_pid?;
+        windows_child_process(shell_pid)
+    }
+
+    #[cfg(not(windows))]
     fn foreground_process_pid(&self) -> Option<i32> {
         if !self.is_running() {
             return None;
@@ -511,6 +572,130 @@ fn process_name_for_pid(pid: i32) -> Option<String> {
     process_name_via_ps(pid)
 }
 
+#[cfg(any(windows, test))]
+fn is_windows_console_host(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "conhost.exe" | "openconsole.exe")
+}
+
+#[cfg(any(windows, test))]
+fn extract_windows_process_name(raw: &str) -> Option<String> {
+    let base = extract_process_name(raw)?;
+    let stripped = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base.as_str()
+    };
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn find_windows_child_in_snapshot(
+    shell_pid: u32,
+    entries: &[(u32, u32, String)],
+) -> Option<(u32, String)> {
+    let mut current_pid = shell_pid;
+    let mut found: Option<(u32, String)> = None;
+    for _ in 0..8 {
+        let next = entries.iter().find(|(pid, ppid, name)| {
+            *ppid == current_pid && *pid != current_pid && !is_windows_console_host(name)
+        });
+        let Some((child_pid, _, raw_name)) = next else {
+            break;
+        };
+        let cleaned = extract_windows_process_name(raw_name).unwrap_or_else(|| raw_name.clone());
+        found = Some((*child_pid, cleaned));
+        current_pid = *child_pid;
+    }
+    found
+}
+
+#[cfg(windows)]
+fn windows_child_process(shell_pid: u32) -> Option<(u32, String)> {
+    use std::ffi::c_void;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const MAX_PATH: usize = 260;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; MAX_PATH],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct SnapshotGuard(*mut c_void);
+    impl Drop for SnapshotGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid non-null, non-INVALID_HANDLE_VALUE snapshot handle
+            // obtained from `CreateToolhelp32Snapshot`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPPROCESS` takes no pointers and returns
+    // `INVALID_HANDLE_VALUE` on failure.
+    let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _guard = SnapshotGuard(handle);
+
+    let mut entry = ProcessEntry32W {
+        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0; MAX_PATH],
+    };
+
+    // SAFETY: `handle` is a valid Toolhelp32 process snapshot and `entry.dw_size` is initialized
+    // to `size_of::<ProcessEntry32W>()`.
+    let mut ok = unsafe { Process32FirstW(handle, &mut entry) };
+    let mut processes = Vec::new();
+    while ok != 0 {
+        let nul = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(MAX_PATH);
+        let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
+        processes.push((entry.th32_process_id, entry.th32_parent_process_id, name));
+        // SAFETY: Same valid snapshot handle and properly sized `ProcessEntry32W` buffer.
+        ok = unsafe { Process32NextW(handle, &mut entry) };
+    }
+
+    find_windows_child_in_snapshot(shell_pid, &processes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,6 +772,95 @@ mod tests {
         assert_eq!(
             extract_process_name("/usr/local/bin/测试进程"),
             Some("测试进程".to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_windows_shell_uses_powershell_instead_of_comspec() {
+        let resolved = PtyConfig::new(24, 80).resolve_program();
+        let file_name = Path::new(&resolved)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&resolved)
+            .to_ascii_lowercase();
+        assert!(
+            file_name == "pwsh.exe" || file_name == "powershell.exe",
+            "expected PowerShell (pwsh.exe or powershell.exe) as Windows default shell, got {resolved:?}"
+        );
+
+        let mut custom = PtyConfig::new(24, 80);
+        custom.program = Some("cmd.exe".to_string());
+        assert_eq!(custom.resolve_program(), "cmd.exe");
+    }
+
+    #[test]
+    fn windows_default_shell_prefers_pwsh_on_path_and_falls_back_to_powershell() {
+        let base = std::env::temp_dir().join(format!(
+            "saltty-shell-resolve-{}",
+            std::process::id()
+        ));
+        let empty_dir = base.join("empty");
+        let pwsh_dir = base.join("pwsh");
+        let dir_named_pwsh = base.join("fake").join("pwsh.exe");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&empty_dir).expect("create empty_dir");
+        std::fs::create_dir_all(&pwsh_dir).expect("create pwsh_dir");
+        std::fs::create_dir_all(&dir_named_pwsh).expect("create fake pwsh.exe dir");
+
+        // Without pwsh.exe (or with only a directory named pwsh.exe), fall back to powershell.exe.
+        assert_eq!(
+            resolve_windows_default_shell_in_paths([empty_dir.clone(), base.join("fake")]),
+            "powershell.exe"
+        );
+
+        // When a pwsh.exe file exists on PATH, prefer it.
+        let pwsh_file = pwsh_dir.join("pwsh.exe");
+        std::fs::write(&pwsh_file, b"").expect("create pwsh.exe stub");
+        assert_eq!(
+            resolve_windows_default_shell_in_paths([empty_dir, pwsh_dir]),
+            pwsh_file.to_string_lossy()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn finds_windows_foreground_child_and_ignores_console_hosts() {
+        let idle = vec![
+            (100, 10, "pwsh.exe".to_string()),
+            (101, 100, "conhost.exe".to_string()),
+            (102, 100, "OpenConsole.exe".to_string()),
+        ];
+        assert_eq!(find_windows_child_in_snapshot(100, &idle), None);
+
+        let running = vec![
+            (100, 10, "pwsh.exe".to_string()),
+            (101, 100, "conhost.exe".to_string()),
+            (200, 100, "cmd.exe".to_string()),
+            (201, 200, "ping.EXE".to_string()),
+        ];
+        assert_eq!(
+            find_windows_child_in_snapshot(100, &running),
+            Some((201, "ping".to_string()))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_toolhelp_snapshot_detects_running_child_process() {
+        let mut child = std::process::Command::new("pwsh.exe")
+            .args(["-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 3"])
+            .spawn()
+            .expect("spawn child pwsh");
+        let child_pid = child.id();
+        let found = windows_child_process(std::process::id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            found,
+            Some((child_pid, "pwsh".to_string())),
+            "expected Toolhelp32 snapshot to find spawned child process"
         );
     }
 

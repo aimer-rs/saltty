@@ -665,7 +665,10 @@ impl vte::Perform for TerminalState {
             b"7" => {
                 if let Some(cwd_bytes) = params.get(1) {
                     let cwd = String::from_utf8_lossy(cwd_bytes).into_owned();
-                    self.cwd = Some(cwd.clone());
+                    if self.cwd.as_deref() != Some(cwd.as_str()) {
+                        self.cwd = Some(cwd.clone());
+                        self.title_version = self.title_version.wrapping_add(1);
+                    }
                     self.events.push(TerminalEvent::CwdChanged(cwd));
                 }
             }
@@ -684,8 +687,30 @@ impl vte::Perform for TerminalState {
                 }
             }
             b"9" => {
-                let notification = self.notify.osc_9(params);
-                self.notified(notification);
+                // ConEmu / Windows Terminal `OSC 9 ; 9 ; <path>` reports current directory.
+                if params.get(1) == Some(&b"9".as_slice()) {
+                    if let Some(rest) = params.get(2..) {
+                        let mut joined = Vec::new();
+                        for (i, part) in rest.iter().enumerate() {
+                            if i > 0 {
+                                joined.push(b';');
+                            }
+                            joined.extend_from_slice(part);
+                        }
+                        let raw = String::from_utf8_lossy(&joined);
+                        let cwd = raw.trim_matches('"').to_string();
+                        if !cwd.is_empty() {
+                            if self.cwd.as_deref() != Some(cwd.as_str()) {
+                                self.cwd = Some(cwd.clone());
+                                self.title_version = self.title_version.wrapping_add(1);
+                            }
+                            self.events.push(TerminalEvent::CwdChanged(cwd));
+                        }
+                    }
+                } else {
+                    let notification = self.notify.osc_9(params);
+                    self.notified(notification);
+                }
             }
             b"52" => {
                 // OSC 52 ; selection ; base64 ST

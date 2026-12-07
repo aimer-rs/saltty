@@ -1,7 +1,8 @@
 //! Embeddable terminal emulator library built with the Aimer framework.
-
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 pub mod fonts;
 pub mod pty;
+pub mod settings;
 pub mod terminal;
 pub mod widget;
 
@@ -30,7 +31,9 @@ fn main() {
         .window(
             WindowAttr::new()
                 .title("Saltty")
-                .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+                .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+                .extend_into_titlebar(cfg!(target_os = "windows"))
+                .titlebar_drag_height(40.0),
         )
         .setup(|| {
             MacosWindowing::new()

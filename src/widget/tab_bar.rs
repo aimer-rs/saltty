@@ -83,8 +83,16 @@ impl TabBar {
             badges: Vec::new(),
             theme: TerminalTheme::default(),
             font_family: FontFamily::SANS_SERIF,
-            left_inset: 80.0,
-            right_inset: 44.0,
+            left_inset: if cfg!(target_os = "windows") {
+                12.0
+            } else {
+                80.0
+            },
+            right_inset: if cfg!(target_os = "windows") {
+                184.0
+            } else {
+                44.0
+            },
             height: 40.0,
             on_select: Rc::new(on_select),
             on_reorder: Rc::new(on_reorder),
@@ -99,6 +107,18 @@ impl TabBar {
     /// Sets the visual theme.
     pub fn theme(mut self, theme: TerminalTheme) -> Self {
         self.theme = theme;
+        self
+    }
+
+    /// Sets the left inset in logical pixels (e.g. macOS traffic lights vs Windows margin).
+    pub fn left_inset(mut self, inset: f32) -> Self {
+        self.left_inset = inset.max(0.0);
+        self
+    }
+
+    /// Sets the right inset in logical pixels (e.g. Windows caption buttons and drag gap).
+    pub fn right_inset(mut self, inset: f32) -> Self {
+        self.right_inset = inset.max(0.0);
         self
     }
 
@@ -773,7 +793,8 @@ impl EventElement for TabBarElement {
     }
 
     fn occludes_pointer_at(&self, pos: Vec2d) -> bool {
-        self.show_pill_mode() && pos.x >= self.left_inset
+        let right_edge = (self.last_width.get() - self.right_inset).max(self.left_inset);
+        self.show_pill_mode() && pos.x >= self.left_inset && pos.x <= right_edge
     }
 
     fn on_event(&self, event: &ElementEvent) -> EventResult {

@@ -12,11 +12,13 @@ use aimer::*;
 
 use super::scroll::{ScrollMode, ScrollSettings};
 
-/// Modal dialog for configuring Saltty scroll behavior (pixel-smooth vs line-stepped and speed).
+/// Modal dialog for configuring Saltty scroll behavior and display preferences.
 #[derive(Clone, StatefulWidget)]
 pub struct SettingsModal {
     initial: ScrollSettings,
     on_change: Rc<dyn Fn(ScrollSettings)>,
+    initial_unix_paths: bool,
+    on_unix_paths_change: Option<Rc<dyn Fn(bool)>>,
     on_close: Rc<dyn Fn()>,
 }
 
@@ -43,8 +45,21 @@ impl SettingsModal {
         Self {
             initial,
             on_change: Rc::new(on_change),
+            initial_unix_paths: false,
+            on_unix_paths_change: None,
             on_close: Rc::new(on_close),
         }
+    }
+
+    /// Configures the initial Unix-style path rendering toggle and change callback.
+    pub fn unix_paths(
+        mut self,
+        initial: bool,
+        on_change: impl Fn(bool) + 'static,
+    ) -> Self {
+        self.initial_unix_paths = initial;
+        self.on_unix_paths_change = Some(Rc::new(on_change));
+        self
     }
 
     /// Returns the enter and exit transition used when presenting or dismissing this modal.
@@ -67,11 +82,21 @@ impl SettingsModal {
     pub(crate) fn speed_label(speed: f32) -> String {
         format!("{speed:.1}\u{00d7}")
     }
+
+    pub(crate) fn path_display_description(unix_paths: bool) -> &'static str {
+        if unix_paths {
+            "Renders Windows paths with / and translates path / input to \\."
+        } else {
+            "Shows paths and sends / input exactly as typed."
+        }
+    }
 }
 
 struct SettingsModalState {
     settings: ScrollSettings,
     on_change: Rc<dyn Fn(ScrollSettings)>,
+    unix_paths: bool,
+    on_unix_paths_change: Option<Rc<dyn Fn(bool)>>,
     on_close: Rc<dyn Fn()>,
 }
 
@@ -90,6 +115,15 @@ impl SettingsModalState {
             (self.on_change)(self.settings);
         }
     }
+
+    fn set_unix_paths(&mut self, enabled: bool) {
+        if self.unix_paths != enabled {
+            self.unix_paths = enabled;
+            if let Some(cb) = &self.on_unix_paths_change {
+                cb(enabled);
+            }
+        }
+    }
 }
 
 impl State<SettingsModal> for SettingsModalState {
@@ -97,6 +131,8 @@ impl State<SettingsModal> for SettingsModalState {
         Self {
             settings: widget.initial,
             on_change: widget.on_change,
+            unix_paths: widget.initial_unix_paths,
+            on_unix_paths_change: widget.on_unix_paths_change,
             on_close: widget.on_close,
         }
     }
@@ -104,6 +140,7 @@ impl State<SettingsModal> for SettingsModalState {
     fn build(this: StateView<Self>, _ctx: &BuildContext) -> impl Widget {
         let font = FontFamily::SANS_SERIF;
         let current = this.settings;
+        let unix_paths = this.unix_paths;
         let close_esc = Rc::clone(&this.on_close);
         let close_shortcut = Rc::clone(&this.on_close);
         let close_btn = Rc::clone(&this.on_close);
@@ -133,7 +170,7 @@ impl State<SettingsModal> for SettingsModalState {
 
         let card = Container::new()
             .width(380)
-            .height(276)
+            .height(384)
             .padding(LayoutSpacing::all(20))
             .decoration(
                 BoxDecoration::new()
@@ -230,6 +267,49 @@ impl State<SettingsModal> for SettingsModalState {
                         Row::new()
                             .vertical_alignment(BoxAlignment::Center)
                             .children(speed_buttons)
+                            .boxed(),
+                        SizedBox::new().height(16).boxed(),
+                        Text::new("Path Display")
+                            .text_style(
+                                TextStyle::new()
+                                    .font_family(font)
+                                    .font_size(13)
+                                    .font_weight(FontWeight::Bold)
+                                    .color(SettingsModal::TITLE_FG),
+                            )
+                            .boxed(),
+                        SizedBox::new().height(8).boxed(),
+                        Row::new()
+                            .vertical_alignment(BoxAlignment::Center)
+                            .children([
+                                Expanded::new().box_child(pill_button(
+                                    "Native".to_string(),
+                                    font,
+                                    !unix_paths,
+                                    move || {
+                                        this.set_state(|state| state.set_unix_paths(false));
+                                    },
+                                )),
+                                SizedBox::new().width(8).boxed(),
+                                Expanded::new().box_child(pill_button(
+                                    "Unix (/)".to_string(),
+                                    font,
+                                    unix_paths,
+                                    move || {
+                                        this.set_state(|state| state.set_unix_paths(true));
+                                    },
+                                )),
+                            ])
+                            .boxed(),
+                        SizedBox::new().height(8).boxed(),
+                        Text::new(SettingsModal::path_display_description(unix_paths))
+                            .text_style(
+                                TextStyle::new()
+                                    .font_family(font)
+                                    .font_size(12)
+                                    .color(SettingsModal::MUTED_FG)
+                                    .text_overflow(TextOverflow::Wrap),
+                            )
                             .boxed(),
                         Expanded::new().box_child(ZeroSizedBox),
                         Row::new()
@@ -330,8 +410,27 @@ mod tests {
     }
 
     #[test]
+    fn settings_modal_state_toggles_unix_paths_and_deduplicates_updates() {
+        let updates: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+        let updates_cb = Rc::clone(&updates);
+
+        let modal = SettingsModal::new(ScrollSettings::default(), |_| {}, || {})
+            .unix_paths(false, move |enabled| updates_cb.borrow_mut().push(enabled));
+        let mut state = SettingsModalState::create(modal);
+
+        assert!(!state.unix_paths);
+        state.set_unix_paths(false); // duplicate is a no-op
+        state.set_unix_paths(true);
+        state.set_unix_paths(true); // duplicate is a no-op
+        state.set_unix_paths(false);
+
+        assert_eq!(*updates.borrow(), vec![true, false]);
+    }
+
+    #[test]
     fn settings_modal_renders_in_headless_app() {
-        let modal = SettingsModal::new(ScrollSettings::default(), |_| {}, || {});
+        let modal = SettingsModal::new(ScrollSettings::default(), |_| {}, || {})
+            .unix_paths(true, |_| {});
         let mut app = AimerApp::start_headless(modal);
         app.render_frame();
     }
